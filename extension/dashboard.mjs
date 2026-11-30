@@ -1,7 +1,7 @@
 import { BiliClient, BiliError, findSourceTab } from "./bilibili.mjs";
 import {
   daysSince, matchesFilter, readSnapshot, resetSnapshot,
-  reviewReason, scanFollowings, unfollowSelected
+  reviewReason, scanWithRecovery, unfollowSelected
 } from "./scan.mjs";
 
 const pageSize = 20;
@@ -27,6 +27,7 @@ let shown = [];
 let matches = [];
 let pageCount = 1;
 let confirmed = null;
+let cooldownClock = null;
 const selected = new Set();
 
 function visibleScan() {
@@ -41,7 +42,32 @@ function options() {
 }
 
 function canSelect() {
-  return account && !active && !connecting && view === "matched";
+  return account && !active && !connecting && !cooldownSeconds() && view === "matched";
+}
+
+function cooldownSeconds() {
+  const deadline = snapshot.scan?.cooldownUntil;
+  return Number.isFinite(deadline) ? Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) : 0;
+}
+
+function formatCooldown(seconds) {
+  const minutes = Math.floor(seconds / 60);
+  return (minutes ? num.format(minutes) + " 分 " : "") + (seconds % 60) + " 秒";
+}
+
+function updateCooldownClock() {
+  if (cooldownClock !== null || !cooldownSeconds()) return;
+  cooldownClock = setInterval(() => {
+    if (cooldownSeconds()) {
+      const scan = visibleScan();
+      renderTask(scan, scan ? [...snapshot.rows.values()] : []);
+      return;
+    }
+    clearInterval(cooldownClock);
+    cooldownClock = null;
+    render();
+    if (!account) void refreshAccount();
+  }, 1000);
 }
 
 function showNotice(text, warning = false) {
@@ -68,6 +94,8 @@ function batchSummary(batch) {
 function renderTask(scan, rows) {
   const done = rows.filter(row => row.activity).length;
   const batch = active?.ready && active.mode === "batch" ? scan?.batch : null;
+  const cooling = cooldownSeconds();
+  const pending = active?.controller.signal.aborted;
   let title, detail, count = "", max = 0, progress = 0;
 
   if (active?.mode === "batch") {
@@ -112,6 +140,14 @@ function renderTask(scan, rows) {
     }
   }
 
+  if (cooling && active?.mode !== "batch") {
+    const willContinue = active?.mode === "scan" && !pending;
+    const remaining = formatCooldown(cooling);
+    title = willContinue ? "B 站限流 · 等待自动续扫" : "B 站限流冷却中";
+    const action = willContinue ? "从原位置自动继续" : account ? "可手动继续扫描" : "可检查登录";
+    detail = `约 ${remaining}后${action}。`;
+  }
+
   $("task-title").textContent = title;
   $("task-count").textContent = count;
   $("task-detail").textContent = detail;
@@ -119,15 +155,14 @@ function renderTask(scan, rows) {
   $("task-progress").max = Math.max(1, max);
   $("task-progress").value = progress;
 
-  const pending = active?.controller.signal.aborted;
-  $("scan-button").disabled = connecting || !!pending;
+  $("scan-button").disabled = connecting || !!pending || (!active && cooling > 0);
   $("scan-button").textContent = active?.mode === "batch" ? "停止取关"
     : active ? "暂停扫描"
     : !account ? "检查登录"
     : !scan ? "开始扫描"
     : scan.phase === "done" ? "重新扫描" : "继续扫描";
   $("restart").hidden = !scan || scan.phase === "done" || !!active;
-  $("restart").disabled = connecting;
+  $("restart").disabled = connecting || cooling > 0;
   const previousBatch = !batch && !active ? scan?.batch : null;
   const previousText = previousBatch
     ? (previousBatch.finished ? "上次取关 " : "上次取关中断 ") + batchSummary(previousBatch)
@@ -286,6 +321,7 @@ function render() {
   daysInputs.forEach(input => { input.disabled = active?.mode === "batch"; });
   renderTask(scan, rows);
   renderResults(scan, rows);
+  updateCooldownClock();
 }
 
 async function identify(signal) {
@@ -301,9 +337,10 @@ async function refreshAccount() {
   connecting = true;
   render();
   try {
+    snapshot = await readSnapshot();
+    if (cooldownSeconds()) return;
     const { currentAccount } = await identify();
     setAccount(currentAccount);
-    snapshot = await readSnapshot();
     if (notice?.connection) showNotice(null);
   } catch (error) {
     setAccount(null);
@@ -326,9 +363,10 @@ async function operate(mode, task) {
   try {
     await navigator.locks.request("bili-follow-cleaner", { ifAvailable: true }, async lock => {
       if (!lock) throw new BiliError("另一个扩展页面正在操作。请回到那个页面查看进度。");
+      snapshot = await readSnapshot();
+      if (cooldownSeconds()) throw new BiliError("请等 B 站限流冷却结束后再继续。", "throttled");
       const { api, currentAccount } = await identify(controller.signal);
       setAccount(currentAccount);
-      snapshot = await readSnapshot();
       if (currentAccount.uid !== expected) {
         throw new BiliError("B 站已切换账号。请为当前账号选择扫描或取关操作。", "changed");
       }
@@ -337,7 +375,8 @@ async function operate(mode, task) {
     });
   } catch (error) {
     if (error.name === "AbortError") {
-      showNotice(mode === "batch" ? "本批取关已停止。" : "扫描已暂停，可以随时继续。");
+      showNotice(mode === "batch" ? "本批取关已停止。"
+        : cooldownSeconds() ? "自动续扫已取消。冷却结束后可手动继续。" : "扫描已暂停，可以随时继续。");
     } else {
       if (error.kind === "account" || error.kind === "tab") setAccount(null);
       showNotice(error.message || "扩展遇到错误，请重试。", true);
@@ -364,7 +403,7 @@ function beginScan(forceNew) {
     const scan = visibleScan();
     if (forceNew || !scan || scan.phase === "done") snapshot = await resetSnapshot(account);
     render();
-    await scanFollowings(api, snapshot, { signal, onProgress: render });
+    await scanWithRecovery(api, snapshot, { signal, onProgress: render });
   });
 }
 

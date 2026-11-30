@@ -1,13 +1,16 @@
 import { signQuery } from "./wbi.mjs";
+import { parseRetryAfter, waitUntil } from "./recovery.mjs";
 
 export const sourcePatterns = ["https://space.bilibili.com/*", "https://www.bilibili.com/*"];
-const platformLimits = new Set([-352, -401, -412, -509, -799, -688, 429, 22014, 4128002]);
+const verificationCodes = new Set([-352, -401, -412, -688, 22014]);
+const throttlingCodes = new Set([-509, -799, 429, 4128002]);
 const unavailableActivity = new Set([404, -404, -403, 4101142, 4101152, 4800021]);
 
 export class BiliError extends Error {
-  constructor(message, kind = "service") {
+  constructor(message, kind = "service", retryAt = null) {
     super(message);
     this.kind = kind;
+    this.retryAt = retryAt;
   }
 }
 
@@ -23,24 +26,6 @@ export async function findSourceTab() {
   const candidates = inWindow.length ? inWindow : await chrome.tabs.query({ url: sourcePatterns });
   const space = candidates.find(tab => tab.url?.startsWith("https://space.bilibili.com/"));
   return (space ?? candidates[0])?.id ?? null;
-}
-
-function waitUntil(timestamp, signal) {
-  signal?.throwIfAborted();
-  const remaining = timestamp - Date.now();
-  if (remaining <= 0) return Promise.resolve();
-
-  return new Promise((resolve, reject) => {
-    const stop = () => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", stop);
-      resolve();
-    }, remaining);
-    signal?.addEventListener("abort", stop, { once: true });
-  });
 }
 
 // Chrome serializes this function and runs it in the Bilibili tab's isolated world.
@@ -115,9 +100,10 @@ async function requestInPage(operation, payload) {
 
   try {
     const response = await fetch(url, options);
-    if (!response.ok) return { status: response.status };
+    const retryAfter = response.headers.get("Retry-After");
+    if (!response.ok) return { status: response.status, retryAfter };
     const body = await response.json();
-    const result = { status: response.status, code: body.code, message: body.message };
+    const result = { status: response.status, code: body.code, message: body.message, retryAfter };
     if (body.data?.v_voucher) return { ...result, problem: "limit" };
 
     // Keep only the fields the extension needs to do its work.
@@ -160,7 +146,7 @@ async function requestInPage(operation, payload) {
   }
 }
 
-function responseData(reply, operation) {
+export function responseData(reply, operation) {
   if (reply?.problem === "tab" || !reply) {
     throw new BiliError("请保留已登录的 B 站网页，再回到扩展继续。", "tab");
   }
@@ -173,9 +159,19 @@ function responseData(reply, operation) {
   if (reply.problem === "network") {
     throw new BiliError("连接 B 站失败或请求超时。请检查网页能否正常打开，再继续。", "network");
   }
-  if (reply.problem === "limit" || [403, 412, 429].includes(reply.status)
-      || platformLimits.has(reply.code) || /频繁|频率|风控|验证码|安全验证|请求过多/.test(reply.message ?? "")) {
-    throw new BiliError("B 站限制了请求或要求验证。请在官网检查提示，稍后可继续。", "limit");
+  const code = Number.isInteger(reply.code) && reply.code !== 0
+    ? String(reply.code) : reply.status >= 400 ? "HTTP " + reply.status : "";
+  const diagnostic = code ? "（" + code + "）" : "";
+  const message = reply.message ?? "";
+  if (reply.problem === "limit" || [403, 412].includes(reply.status)
+      || verificationCodes.has(reply.code) || /风控|验证码|安全验证|安全校验|安全风险|访问被拦截/.test(message)) {
+    throw new BiliError("B 站拦截了请求或要求验证" + diagnostic + "。请先在官网检查提示，再继续。", "limit");
+  }
+  const retryAt = parseRetryAfter(reply.retryAfter);
+  if (reply.status === 429 || throttlingCodes.has(reply.code)
+      || /(?:请求|访问)(?:过于|过|太)频繁|请求过多|频率限制/.test(message)
+      || (reply.status === 503 && retryAt !== null)) {
+    throw new BiliError("B 站暂时限制了请求频率" + diagnostic + "。", "throttled", retryAt);
   }
   if (["dynamic", "videos"].includes(operation) && unavailableActivity.has(reply.code ?? reply.status)) {
     throw new BiliError("B 站未提供此账号的更新记录。", "unavailable");
@@ -193,6 +189,7 @@ export class BiliClient {
   constructor(tabId) {
     this.tabId = tabId;
     this.nextRequestAt = 0;
+    this.readDelay = 800;
     this.owner = null;
     this.images = null;
   }
@@ -200,7 +197,7 @@ export class BiliClient {
   async request(operation, payload = {}, signal) {
     await waitUntil(this.nextRequestAt, signal);
     signal?.throwIfAborted();
-    this.nextRequestAt = Date.now() + (operation === "unfollow" ? 1600 : 800);
+    this.nextRequestAt = Date.now() + (operation === "unfollow" ? 1600 : this.readDelay);
     let results;
     try {
       results = await chrome.scripting.executeScript({
@@ -212,6 +209,10 @@ export class BiliClient {
       throw new BiliError("B 站标签页已关闭、离开本站或无法访问。打开 B 站后可继续。", "tab");
     }
     return responseData(results[0]?.result, operation);
+  }
+
+  slowScanReads() {
+    this.readDelay = 2000;
   }
 
   async identify(signal) {

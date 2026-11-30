@@ -1,4 +1,5 @@
 import { BiliError, normalizeId } from "./bilibili.mjs";
+import { scanBackoff, waitUntil } from "./recovery.mjs";
 
 export const DAY = 86_400_000;
 export const INACTIVE_DAYS = [7, 30, 365];
@@ -208,6 +209,53 @@ export async function scanFollowings(api, snapshot, { signal, onProgress, save =
   scan.phase = "done";
   scan.finishedAt = Date.now();
   await save(scan);
+}
+
+export async function scanWithRecovery(api, snapshot, options) {
+  const { signal, onProgress, save = saveSnapshot, wait = waitUntil, now = Date.now } = options;
+  const { scan } = snapshot;
+  let attempts = 0;
+
+  while (true) {
+    const cooldown = scan.cooldownUntil;
+    if (cooldown) {
+      await wait(cooldown, signal);
+      signal?.throwIfAborted();
+      delete scan.cooldownUntil;
+      await save(scan);
+      api.slowScanReads();
+      onProgress();
+    }
+
+    try {
+      if (cooldown && (await api.identify(signal)).uid !== scan.owner) {
+        throw new BiliError("B 站已切换账号。请重新连接后为当前账号选择扫描。", "account");
+      }
+      await scanFollowings(api, snapshot, {
+        signal, save,
+        onProgress: () => {
+          attempts = 0;
+          onProgress();
+        }
+      });
+      return;
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error.kind !== "throttled") throw error;
+      const delay = scanBackoff[attempts];
+      if (delay === undefined) {
+        if (error.retryAt > now()) {
+          scan.cooldownUntil = error.retryAt;
+          await save(scan);
+        }
+        throw new BiliError("B 站仍在限流，已保存进度。请稍后点「继续扫描」。", "throttled");
+      }
+      attempts++;
+      scan.cooldownUntil = Math.max(now() + delay, error.retryAt ?? 0);
+      await save(scan);
+      onProgress();
+    }
+  }
 }
 
 export async function unfollowSelected(api, snapshot, options) {
