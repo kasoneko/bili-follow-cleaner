@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B 站关注清理助手</title>
+  <link rel="icon" href="icons/icon32.png">
+  <link rel="stylesheet" href="dashboard.css">
+</head>
+<body>
+  <header class="top-bar">
+    <div class="shell top-inner">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="" width="34" height="34">
+        <span>关注清理助手</span>
+      </div>
+      <button id="account-button" class="account" type="button" title="打开 B 站">
+        <span class="connection-dot" aria-hidden="true"></span>
+        <span id="account-name">连接 B 站中</span>
+        <span class="external" aria-hidden="true">↗</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="shell workspace">
+    <div class="intro">
+      <h1>清理 B 站关注</h1>
+      <p>筛出长时间没更新的账号，勾选你想取关的人。</p>
+    </div>
+
+    <section class="card scan-card" aria-label="扫描关注">
+      <div class="rules">
+        <fieldset class="threshold">
+          <legend>停更时长</legend>
+          <div class="segments">
+            <label><input type="radio" name="days" value="7"><span>1 周</span></label>
+            <label><input type="radio" name="days" value="30" checked><span>1 个月</span></label>
+            <label><input type="radio" name="days" value="365"><span>1 年</span></label>
+          </div>
+        </fieldset>
+        <label class="toggle">
+          <input id="only-one-way" type="checkbox" role="switch" checked>
+          <span class="toggle-track" aria-hidden="true"></span>
+          <span>仅看未互关</span>
+        </label>
+      </div>
+      <div class="task">
+        <div class="task-copy">
+          <div class="task-heading"><strong id="task-title">连接 B 站中</strong><span id="task-count"></span></div>
+          <progress id="task-progress" max="100" value="0" aria-label="扫描或取关进度" hidden></progress>
+          <p id="task-detail">请保留已登录的 B 站网页。</p>
+        </div>
+        <div class="task-actions">
+          <button class="button secondary" id="restart" type="button" hidden>重新扫描</button>
+          <button class="button primary" id="scan-button" type="button" disabled>检查登录</button>
+        </div>
+      </div>
+      <p id="notice" class="notice" role="status" hidden></p>
+    </section>
+
+    <section class="card results" aria-labelledby="results-title">
+      <div class="result-head">
+        <div>
+          <h2 id="results-title">扫描结果</h2>
+          <p id="result-detail">按最近可见的动态或视频投稿计算。</p>
+        </div>
+        <label class="search">
+          <span class="search-icon" aria-hidden="true"></span>
+          <input id="search" type="search" aria-label="搜索昵称或 UID" placeholder="搜索昵称或 UID">
+        </label>
+      </div>
+      <div class="result-controls">
+        <div class="views" aria-label="结果类型">
+          <button type="button" data-view="matched" aria-pressed="true">符合条件 <span id="matches-count">0</span></button>
+          <button type="button" data-view="review" aria-pressed="false">待核对 <span id="review-count">0</span></button>
+        </div>
+        <div class="selection-actions">
+          <button type="button" class="text-button" id="select-all" disabled>全选筛选结果</button>
+          <button class="button danger-outline" type="button" id="batch-button" disabled>批量取关</button>
+        </div>
+      </div>
+      <div class="table-wrap" id="table-wrap" hidden>
+        <table>
+          <thead>
+            <tr>
+              <th class="check-cell" scope="col"><input id="select-page" type="checkbox" aria-label="全选本页"></th>
+              <th scope="col">关注账号</th>
+              <th scope="col">停更时间</th>
+              <th class="latest-column" scope="col">最近更新</th>
+              <th scope="col">关注关系</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <div class="empty" id="empty">
+        <div class="empty-mark" aria-hidden="true"><i></i><i></i><i></i></div>
+        <strong id="empty-title">还没有扫描结果</strong>
+        <p id="empty-detail">登录 B 站后，点「开始扫描」。</p>
+      </div>
+      <div class="pagination" id="pagination" hidden>
+        <span id="visible-count"></span>
+        <div>
+          <button class="button secondary compact" id="previous" type="button">上一页</button>
+          <span id="page-number"></span>
+          <button class="button secondary compact" id="next" type="button">下一页</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-detail">
+    <form method="dialog">
+      <h2 id="confirm-title">确认取关</h2>
+      <p id="confirm-detail"></p>
+      <ul id="confirm-names" class="selection-preview"></ul>
+      <div class="dialog-actions">
+        <button class="button secondary" type="submit" value="cancel" autofocus>取消</button>
+        <button class="button danger" type="submit" value="confirm" id="confirm-button">确认取关</button>
+      </div>
+    </form>
+  </dialog>
+  <script type="module" src="dashboard.mjs"></script>
+</body>
+</html>

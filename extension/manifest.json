@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "B 站关注清理助手",
+  "version": "1.0.0",
+  "description": "按最近动态、投稿和互关状态筛选 B 站关注，勾选后批量取关。",
+  "minimum_chrome_version": "116",
+  "permissions": ["scripting", "storage"],
+  "host_permissions": [
+    "https://www.bilibili.com/*",
+    "https://space.bilibili.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "打开 B 站关注清理助手",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

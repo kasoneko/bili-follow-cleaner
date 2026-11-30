@@ -1,0 +1,471 @@
+import { BiliClient, BiliError, findSourceTab } from "./bilibili.mjs";
+import {
+  daysSince, matchesFilter, readSnapshot, resetSnapshot,
+  reviewReason, scanFollowings, unfollowSelected
+} from "./scan.mjs";
+
+const pageSize = 20;
+const $ = id => document.getElementById(id);
+const daysInputs = [...document.querySelectorAll("input[name=days]")];
+const viewButtons = [...document.querySelectorAll("[data-view]")];
+const num = new Intl.NumberFormat("zh-CN");
+const date = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeZone: "Asia/Shanghai" });
+const compactDate = new Intl.DateTimeFormat("sv-SE", { dateStyle: "short", timeZone: "Asia/Shanghai" });
+const dateTime = new Intl.DateTimeFormat("zh-CN", {
+  dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Shanghai"
+});
+
+let account = null;
+let snapshot = { scan: null, rows: new Map() };
+let connecting = false;
+let lastConnect = 0;
+let active = null;
+let notice = null;
+let view = "matched";
+let page = 1;
+let shown = [];
+let matches = [];
+let pageCount = 1;
+let confirmed = null;
+const selected = new Set();
+
+function visibleScan() {
+  return snapshot.scan?.owner === account?.uid ? snapshot.scan : null;
+}
+
+function options() {
+  return {
+    days: Number(daysInputs.find(input => input.checked).value),
+    onlyOneWay: $("only-one-way").checked
+  };
+}
+
+function canSelect() {
+  return account && !active && !connecting && view === "matched";
+}
+
+function showNotice(text, warning = false) {
+  notice = text ? { text, warning } : null;
+}
+
+function setAccount(next) {
+  if (next?.uid !== account?.uid) {
+    selected.clear();
+    page = 1;
+  }
+  account = next;
+}
+
+function batchSummary(batch) {
+  const awaiting = batch.pending ? 1 : 0;
+  const left = batch.total - batch.removed - batch.skipped - awaiting;
+  const sections = ["成功 " + num.format(batch.removed), "跳过 " + num.format(batch.skipped)];
+  if (awaiting) sections.push("待确认 " + batch.pending);
+  if (left > 0) sections.push("未处理 " + num.format(left));
+  return sections.join(" · ");
+}
+
+function renderTask(scan, rows) {
+  const done = rows.filter(row => row.activity).length;
+  const batch = active?.ready && active.mode === "batch" ? scan?.batch : null;
+  let title, detail, count = "", max = 0, progress = 0;
+
+  if (active?.mode === "batch") {
+    title = active.controller.signal.aborted ? "正在停止取关" : "正在批量取关";
+    detail = batch ? batchSummary(batch) : "正在核对当前 B 站账号。";
+    if (batch) {
+      max = batch.total;
+      progress = batch.removed + batch.skipped;
+      count = `${num.format(progress)} / ${num.format(max)}`;
+    }
+  } else if (connecting) {
+    title = "正在连接 B 站";
+    detail = "请保留已登录的 B 站网页。";
+  } else if (!account) {
+    title = "请先登录 B 站";
+    detail = "打开 B 站并登录，再回到此页检查登录。";
+  } else if (!scan) {
+    title = active ? "正在读取关注列表" : "准备扫描";
+    detail = "扫描较多账号时，可以暂停并从进度处继续。";
+  } else if (scan.phase === "list") {
+    title = active ? "正在读取关注列表" : "关注列表读取暂停";
+    max = scan.total ?? 0;
+    progress = rows.length;
+    count = num.format(progress) + (scan.total === null ? " 个" : " / " + num.format(max));
+    detail = "正在分页读取当前账号的关注。";
+    if (!active) detail = "关注列表进度已保存在本机。";
+  } else {
+    if (scan.phase === "done") title = scan.listComplete ? "扫描完成" : "已扫描可读取的关注";
+    else title = active ? "正在检查更新时间" : "扫描已暂停";
+    if (active?.controller.signal.aborted) title = "正在暂停扫描";
+    max = rows.length;
+    progress = done;
+    count = `${num.format(done)} / ${num.format(rows.length)} 个`;
+    if (!scan.listComplete) {
+      detail = `B 站报告 ${num.format(scan.total)} 个关注，本次读到 ${num.format(rows.length)} 个。`;
+    } else if (active) {
+      detail = "保留此页和 B 站网页，扫描进度会自动保存。";
+    } else if (scan.phase === "done") {
+      detail = "完成于 " + dateTime.format(scan.finishedAt);
+    } else {
+      detail = "继续扫描会从上次保存的位置开始。";
+    }
+  }
+
+  $("task-title").textContent = title;
+  $("task-count").textContent = count;
+  $("task-detail").textContent = detail;
+  $("task-progress").hidden = max <= 0;
+  $("task-progress").max = Math.max(1, max);
+  $("task-progress").value = progress;
+
+  const pending = active?.controller.signal.aborted;
+  $("scan-button").disabled = connecting || !!pending;
+  $("scan-button").textContent = active?.mode === "batch" ? "停止取关"
+    : active ? "暂停扫描"
+    : !account ? "检查登录"
+    : !scan ? "开始扫描"
+    : scan.phase === "done" ? "重新扫描" : "继续扫描";
+  $("restart").hidden = !scan || scan.phase === "done" || !!active;
+  $("restart").disabled = connecting;
+  const previousBatch = !batch && !active ? scan?.batch : null;
+  const previousText = previousBatch
+    ? (previousBatch.finished ? "上次取关 " : "上次取关中断 ") + batchSummary(previousBatch)
+    : "";
+  const skipped = previousBatch?.skippedNames?.length
+    ? "。" + previousBatch.skippedNames.join("、") : "";
+  $("notice").hidden = !notice && !previousText;
+  $("notice").textContent = [notice?.text, previousText ? previousText + skipped : ""].filter(Boolean).join(" ");
+  $("notice").classList.toggle("warning", notice?.warning === true || !!previousBatch?.pending);
+}
+
+function node(tag, className, value) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (value != null) element.textContent = value;
+  return element;
+}
+
+function personCell(row) {
+  const person = node("div", "person");
+  const initial = node("span", "initial", Array.from(row.name)[0] ?? "·");
+  initial.setAttribute("aria-hidden", "true");
+  const who = node("span");
+  const link = node("a", "", row.name);
+  link.href = "https://space.bilibili.com/" + row.mid;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.title = "打开 " + row.name + " 的 B 站空间";
+  who.append(link, node("small", "cell-subtext", "UID " + row.mid));
+  person.append(initial, who);
+  return person;
+}
+
+function rowElement(row, reason) {
+  const element = node("tr");
+  const checkCell = node("td", "check-cell");
+  if (view === "matched") {
+    const check = node("input");
+    check.type = "checkbox";
+    check.dataset.mid = row.mid;
+    check.setAttribute("aria-label", "选择 " + row.name);
+    checkCell.append(check);
+  }
+  const who = node("td");
+  who.append(personCell(row));
+
+  const age = node("td");
+  const ageLabel = row.activity.kind === "known" ? num.format(daysSince(row.activity)) + " 天" : "—";
+  age.append(node("strong", "age", ageLabel));
+  const updated = node("td", "latest-column");
+  if (row.activity.kind === "known") {
+    const dateLabel = date.format(row.activity.lastAt);
+    updated.append(node("time", "", dateLabel));
+    const time = updated.firstElementChild;
+    time.dateTime = new Date(row.activity.lastAt).toISOString();
+    time.title = dateTime.format(row.activity.lastAt);
+    updated.append(node("small", "cell-subtext", reason || row.activity.source));
+    age.append(node("small", "cell-subtext mobile-update", reason || compactDate.format(row.activity.lastAt)));
+  } else {
+    updated.append(node("span", "review-message", reason));
+    age.append(node("small", "cell-subtext mobile-update review-message", reason));
+  }
+
+  const relation = node("td");
+  const relationName = row.attribute === 2 ? "单向关注" : row.attribute === 6 ? "互关" : "待核对";
+  relation.append(node("span", row.attribute === 6 ? "relationship mutual" : "relationship", relationName));
+  if (row.removal === "pending") relation.append(node("small", "cell-subtext pending", "上次取关结果待确认"));
+  element.append(checkCell, who, age, updated, relation);
+  return element;
+}
+
+function renderSelection() {
+  const enabled = !!canSelect();
+  const pageSelection = shown.filter(row => selected.has(row.mid)).length;
+  const pageCheck = $("select-page");
+  pageCheck.hidden = view === "review";
+  pageCheck.disabled = !enabled || shown.length === 0;
+  pageCheck.checked = shown.length > 0 && pageSelection === shown.length;
+  pageCheck.indeterminate = pageSelection > 0 && pageSelection < shown.length;
+  for (const checkbox of $("rows").querySelectorAll("input[data-mid]")) {
+    checkbox.disabled = !enabled;
+    checkbox.checked = selected.has(checkbox.dataset.mid);
+    checkbox.closest("tr").classList.toggle("is-selected", checkbox.checked);
+  }
+
+  $("select-all").hidden = view === "review";
+  $("select-all").disabled = !enabled || matches.length === 0;
+  $("select-all").textContent = matches.length > 0 && selected.size === matches.length
+    ? "取消全选" : "全选筛选结果";
+  $("batch-button").disabled = !enabled || selected.size === 0;
+  $("batch-button").textContent = "批量取关" + (selected.size ? `（${num.format(selected.size)}）` : "");
+}
+
+function renderResults(scan, rows) {
+  const { days, onlyOneWay } = options();
+  const review = new Map();
+  const candidates = [];
+  for (const row of rows) {
+    if (matchesFilter(row, days, onlyOneWay)) candidates.push(row);
+    const reason = reviewReason(row, days, onlyOneWay);
+    if (reason) review.set(row, reason);
+  }
+  candidates.sort((a, b) => a.activity.lastAt - b.activity.lastAt);
+
+  const query = $("search").value.trim().toLocaleLowerCase("zh-CN");
+  const contains = row => !query || row.name.toLocaleLowerCase("zh-CN").includes(query) || row.mid.includes(query);
+  matches = candidates.filter(contains);
+  const results = view === "matched" ? matches : [...review.keys()].filter(contains);
+  pageCount = Math.max(1, Math.ceil(results.length / pageSize));
+  page = Math.min(page, pageCount);
+  shown = results.slice((page - 1) * pageSize, page * pageSize);
+
+  $("result-detail").textContent = view === "matched"
+    ? "按最近可见的动态或视频投稿计算，门槛为 " + days + " 天。"
+    : "这里列出更新时间或关注关系待核对的账号。";
+  $("matches-count").textContent = num.format(candidates.length);
+  $("review-count").textContent = num.format(review.size);
+  viewButtons.forEach(button => button.setAttribute("aria-pressed", String(button.dataset.view === view)));
+  $("rows").replaceChildren(...shown.map(row => rowElement(row, review.get(row))));
+  $("search").disabled = !scan;
+  $("search").value = scan ? $("search").value : "";
+  $("table-wrap").hidden = shown.length === 0;
+  $("empty").hidden = shown.length > 0;
+  $("pagination").hidden = shown.length === 0;
+  $("visible-count").textContent = `第 ${num.format((page - 1) * pageSize + 1)}–${num.format((page - 1) * pageSize + shown.length)} 条，共 ${num.format(results.length)} 条`;
+  $("page-number").textContent = `${page} / ${pageCount}`;
+  $("next").disabled = page >= pageCount;
+  $("previous").disabled = page <= 1;
+
+  let emptyTitle = "还没有扫描结果";
+  let emptyDetail = account ? "点「开始扫描」读取你的关注列表。" : "登录 B 站后，点「开始扫描」。";
+  if (query) {
+    emptyTitle = "没有匹配的账号";
+    emptyDetail = "可以试试其他昵称或 UID。";
+  } else if (active?.mode === "scan") {
+    emptyTitle = "结果会陆续显示";
+    emptyDetail = "扩展正在读取关注列表或检查更新。";
+  } else if (scan) {
+    emptyTitle = view === "matched" ? "暂无符合条件的账号" : "暂无待核对账号";
+    emptyDetail = scan.phase === "done"
+      ? "可调整停更时长或互关开关。"
+      : "继续扫描以检查剩余关注。";
+  }
+  $("empty-title").textContent = emptyTitle;
+  $("empty-detail").textContent = emptyDetail;
+  renderSelection();
+}
+
+function render() {
+  const scan = visibleScan();
+  const rows = scan ? [...snapshot.rows.values()] : [];
+  $("account-button").classList.toggle("connected", !!account);
+  $("account-name").textContent = account?.name || (connecting ? "连接 B 站中" : "打开 B 站");
+  $("account-button").title = account ? "打开我的 B 站关注页" : "打开 B 站登录";
+  $("only-one-way").disabled = active?.mode === "batch";
+  daysInputs.forEach(input => { input.disabled = active?.mode === "batch"; });
+  renderTask(scan, rows);
+  renderResults(scan, rows);
+}
+
+async function identify(signal) {
+  const tabId = await findSourceTab();
+  if (tabId === null) throw new BiliError("请先打开 B 站网页并登录。", "tab");
+  const api = new BiliClient(tabId);
+  const currentAccount = await api.identify(signal);
+  return { api, currentAccount };
+}
+
+async function refreshAccount() {
+  if (active || connecting) return;
+  connecting = true;
+  render();
+  try {
+    const { currentAccount } = await identify();
+    setAccount(currentAccount);
+    snapshot = await readSnapshot();
+    if (notice?.connection) showNotice(null);
+  } catch (error) {
+    setAccount(null);
+    showNotice(error.message, error.kind !== "account" && error.kind !== "tab");
+    notice.connection = true;
+  } finally {
+    connecting = false;
+    lastConnect = Date.now();
+    render();
+  }
+}
+
+async function operate(mode, task) {
+  if (!account || connecting || active) return;
+  const expected = account.uid;
+  const controller = new AbortController();
+  active = { mode, controller, ready: false };
+  showNotice(null);
+  render();
+  try {
+    await navigator.locks.request("bili-follow-cleaner", { ifAvailable: true }, async lock => {
+      if (!lock) throw new BiliError("另一个扩展页面正在操作。请回到那个页面查看进度。");
+      const { api, currentAccount } = await identify(controller.signal);
+      setAccount(currentAccount);
+      snapshot = await readSnapshot();
+      if (currentAccount.uid !== expected) {
+        throw new BiliError("B 站已切换账号。请为当前账号选择扫描或取关操作。", "changed");
+      }
+      controller.signal.throwIfAborted();
+      await task(api, controller.signal);
+    });
+  } catch (error) {
+    if (error.name === "AbortError") {
+      showNotice(mode === "batch" ? "本批取关已停止。" : "扫描已暂停，可以随时继续。");
+    } else {
+      if (error.kind === "account" || error.kind === "tab") setAccount(null);
+      showNotice(error.message || "扩展遇到错误，请重试。", true);
+    }
+    snapshot = await readSnapshot().catch(() => snapshot);
+  } finally {
+    active = null;
+    lastConnect = Date.now();
+    render();
+  }
+}
+
+function changedFilter() {
+  selected.clear();
+  page = 1;
+  render();
+}
+
+function beginScan(forceNew) {
+  selected.clear();
+  view = "matched";
+  page = 1;
+  return operate("scan", async (api, signal) => {
+    const scan = visibleScan();
+    if (forceNew || !scan || scan.phase === "done") snapshot = await resetSnapshot(account);
+    render();
+    await scanFollowings(api, snapshot, { signal, onProgress: render });
+  });
+}
+
+function previewBatch() {
+  if (!canSelect() || !selected.size) return;
+  const chosen = matches.filter(row => selected.has(row.mid));
+  if (!chosen.length) return;
+  const criteria = options();
+  confirmed = { ...criteria, ids: chosen.map(row => row.mid) };
+  $("confirm-detail").textContent = `将逐个取关你勾选的 ${num.format(chosen.length)} 个账号。`;
+  $("confirm-names").replaceChildren(...chosen.map(row => node("li", "", row.name + " · " + row.mid)));
+  $("confirm-button").textContent = `确认取关（${num.format(chosen.length)}）`;
+  const dialog = $("confirm-dialog");
+  dialog.returnValue = "";
+  dialog.showModal();
+}
+
+function finishConfirmation() {
+  const choice = confirmed;
+  confirmed = null;
+  if (!choice || $("confirm-dialog").returnValue !== "confirm") return;
+  selected.clear();
+  void operate("batch", async (api, signal) => {
+    if (!visibleScan() || choice.ids.some(mid => {
+      const row = snapshot.rows.get(mid);
+      return !row || !matchesFilter(row, choice.days, choice.onlyOneWay);
+    })) throw new BiliError("列表已发生变化。请重新勾选想取关的账号。");
+    await unfollowSelected(api, snapshot, {
+      ...choice, signal, onProgress: () => { active.ready = true; render(); }
+    });
+  });
+}
+
+$("scan-button").addEventListener("click", () => {
+  if (active) {
+    active.controller.abort();
+    render();
+  } else if (account) {
+    void beginScan(false);
+  } else {
+    void refreshAccount();
+  }
+});
+$("restart").addEventListener("click", () => { void beginScan(true); });
+$("account-button").addEventListener("click", () => {
+  const url = account ? "https://space.bilibili.com/" + account.uid + "/relation/follow" : "https://www.bilibili.com/";
+  void chrome.tabs.create({ url });
+});
+daysInputs.forEach(input => input.addEventListener("change", changedFilter));
+$("only-one-way").addEventListener("change", changedFilter);
+$("search").addEventListener("input", changedFilter);
+viewButtons.forEach(button => button.addEventListener("click", () => {
+  view = button.dataset.view;
+  changedFilter();
+}));
+$("previous").addEventListener("click", () => {
+  page = Math.max(1, page - 1);
+  render();
+});
+$("next").addEventListener("click", () => {
+  page = Math.min(pageCount, page + 1);
+  render();
+});
+$("rows").addEventListener("change", event => {
+  const mid = event.target.dataset.mid;
+  if (!canSelect() || !mid) return;
+  if (event.target.checked) selected.add(mid);
+  else selected.delete(mid);
+  renderSelection();
+});
+$("select-page").addEventListener("change", event => {
+  if (!canSelect()) return;
+  for (const row of shown) {
+    if (event.target.checked) selected.add(row.mid);
+    else selected.delete(row.mid);
+  }
+  renderSelection();
+});
+$("select-all").addEventListener("click", () => {
+  if (!canSelect()) return;
+  if (matches.length === selected.size) selected.clear();
+  else matches.forEach(row => selected.add(row.mid));
+  renderSelection();
+});
+$("batch-button").addEventListener("click", previewBatch);
+$("confirm-dialog").addEventListener("close", finishConfirmation);
+window.addEventListener("focus", () => {
+  if (Date.now() - lastConnect >= 2200) void refreshAccount();
+});
+chrome.storage.onChanged.addListener((_changes, area) => {
+  if (area === "local" && !active && !connecting) {
+    void readSnapshot().then(current => {
+      if (active || connecting) return;
+      snapshot = current;
+      const { days, onlyOneWay } = options();
+      for (const mid of selected) {
+        const row = snapshot.rows.get(mid);
+        if (!row || !matchesFilter(row, days, onlyOneWay)) selected.delete(mid);
+      }
+      render();
+    }).catch(() => {});
+  }
+});
+void refreshAccount();
