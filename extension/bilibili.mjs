@@ -1,7 +1,8 @@
 import { signQuery } from "./wbi.mjs";
 import { parseRetryAfter, waitUntil } from "./recovery.mjs";
 
-export const sourcePatterns = ["https://space.bilibili.com/*", "https://www.bilibili.com/*"];
+const sourcePatterns = ["https://space.bilibili.com/*", "https://www.bilibili.com/*"];
+const connectionFailures = new Set(["tab", "sleeping", "permission"]);
 const verificationCodes = new Set([-352, -401, -412, -688, 22014]);
 const throttlingCodes = new Set([-509, -799, 429, 4128002]);
 const unavailableActivity = new Set([404, -404, -403, 4101142, 4101152, 4800021]);
@@ -21,11 +22,51 @@ export function normalizeId(value) {
   return typeof value === "string" && /^[1-9]\d{0,19}$/.test(value) ? value : null;
 }
 
-export async function findSourceTab() {
-  const inWindow = await chrome.tabs.query({ url: sourcePatterns, currentWindow: true });
-  const candidates = inWindow.length ? inWindow : await chrome.tabs.query({ url: sourcePatterns });
-  const space = candidates.find(tab => tab.url?.startsWith("https://space.bilibili.com/"));
-  return (space ?? candidates[0])?.id ?? null;
+function isSourceUrl(url) {
+  return typeof url === "string" && sourcePatterns.some(pattern => url.startsWith(pattern.slice(0, -1)));
+}
+
+function sleepingTab() {
+  return new BiliError("浏览器已休眠 B 站标签页。切到 B 站让页面加载，再回来点「检查登录」。", "sleeping");
+}
+
+function deniedTab() {
+  return new BiliError("浏览器没有授予此 B 站页面的访问权限。请在扩展详情里检查「网站访问权限」。", "permission");
+}
+
+export async function connectToBili(signal) {
+  const [current, matches] = await Promise.all([
+    chrome.tabs.getCurrent(), chrome.tabs.query({ url: sourcePatterns })
+  ]);
+  signal?.throwIfAborted();
+  const tabs = matches.filter(tab => Number.isInteger(tab.id) && tab.id >= 0 && isSourceUrl(tab.url)
+    && (!tab.pendingUrl || isSourceUrl(tab.pendingUrl)));
+  if (!tabs.length) {
+    if (!await chrome.permissions.contains({ origins: sourcePatterns })) throw deniedTab();
+    throw new BiliError("请在安装了此扩展的浏览器中打开 B 站网页版，等页面加载后再检查登录。", "tab");
+  }
+
+  const candidates = tabs.filter(tab => !tab.discarded && !tab.frozen);
+  if (!candidates.length) throw sleepingTab();
+  candidates.sort((a, b) =>
+    Number(b.status === "complete") - Number(a.status === "complete")
+    || Number(b.windowId === current?.windowId) - Number(a.windowId === current?.windowId)
+    || Number(!!b.active) - Number(!!a.active)
+    || (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0)
+  );
+
+  let failure;
+  for (const tab of candidates) {
+    signal?.throwIfAborted();
+    const api = new BiliClient(tab.id);
+    try {
+      return { api, currentAccount: await api.identify(signal) };
+    } catch (error) {
+      if (!connectionFailures.has(error.kind)) throw error;
+      failure ??= error;
+    }
+  }
+  throw failure;
 }
 
 // Chrome serializes this function and runs it in the Bilibili tab's isolated world.
@@ -205,8 +246,17 @@ export class BiliClient {
         func: requestInPage,
         args: [operation, { ...payload, owner: this.owner }]
       });
-    } catch {
-      throw new BiliError("B 站标签页已关闭、离开本站或无法访问。打开 B 站后可继续。", "tab");
+    } catch (error) {
+      signal?.throwIfAborted();
+      const tab = await chrome.tabs.get(this.tabId).catch(() => null);
+      if (tab?.discarded || tab?.frozen) throw sleepingTab();
+      if (/must request permission|host permission|site access|blocked by (?:your )?administrator/i.test(error?.message ?? "")) {
+        throw deniedTab();
+      }
+      if (!tab || !isSourceUrl(tab.url)) {
+        throw new BiliError("刚才连接的 B 站标签页已关闭或正在跳转。请打开 B 站网页后重试。", "tab");
+      }
+      throw new BiliError("浏览器暂时无法连接这个 B 站标签页。请回到该页面刷新，再检查登录。", "tab");
     }
     return responseData(results[0]?.result, operation);
   }

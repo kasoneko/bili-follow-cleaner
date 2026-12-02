@@ -1,4 +1,4 @@
-import { BiliClient, BiliError, findSourceTab } from "./bilibili.mjs";
+import { BiliError, connectToBili } from "./bilibili.mjs";
 import {
   daysSince, matchesFilter, readSnapshot, resetSnapshot,
   reviewReason, scanWithRecovery, unfollowSelected
@@ -110,8 +110,8 @@ function renderTask(scan, rows) {
     title = "正在连接 B 站";
     detail = "请保留已登录的 B 站网页。";
   } else if (!account) {
-    title = "请先登录 B 站";
-    detail = "打开 B 站并登录，再回到此页检查登录。";
+    title = "尚未连接 B 站";
+    detail = "打开已登录的 B 站网页，再回到此页检查登录。";
   } else if (!scan) {
     title = active ? "正在读取关注列表" : "准备扫描";
     detail = "扫描较多账号时，可以暂停并从进度处继续。";
@@ -324,14 +324,6 @@ function render() {
   updateCooldownClock();
 }
 
-async function identify(signal) {
-  const tabId = await findSourceTab();
-  if (tabId === null) throw new BiliError("请先打开 B 站网页并登录。", "tab");
-  const api = new BiliClient(tabId);
-  const currentAccount = await api.identify(signal);
-  return { api, currentAccount };
-}
-
 async function refreshAccount() {
   if (active || connecting) return;
   connecting = true;
@@ -339,7 +331,7 @@ async function refreshAccount() {
   try {
     snapshot = await readSnapshot();
     if (cooldownSeconds()) return;
-    const { currentAccount } = await identify();
+    const { currentAccount } = await connectToBili();
     setAccount(currentAccount);
     if (notice?.connection) showNotice(null);
   } catch (error) {
@@ -365,7 +357,7 @@ async function operate(mode, task) {
       if (!lock) throw new BiliError("另一个扩展页面正在操作。请回到那个页面查看进度。");
       snapshot = await readSnapshot();
       if (cooldownSeconds()) throw new BiliError("请等 B 站限流冷却结束后再继续。", "throttled");
-      const { api, currentAccount } = await identify(controller.signal);
+      const { api, currentAccount } = await connectToBili(controller.signal);
       setAccount(currentAccount);
       if (currentAccount.uid !== expected) {
         throw new BiliError("B 站已切换账号。请为当前账号选择扫描或取关操作。", "changed");
@@ -378,7 +370,7 @@ async function operate(mode, task) {
       showNotice(mode === "batch" ? "本批取关已停止。"
         : cooldownSeconds() ? "自动续扫已取消。冷却结束后可手动继续。" : "扫描已暂停，可以随时继续。");
     } else {
-      if (error.kind === "account" || error.kind === "tab") setAccount(null);
+      if (["account", "tab", "sleeping", "permission"].includes(error.kind)) setAccount(null);
       showNotice(error.message || "扩展遇到错误，请重试。", true);
     }
     snapshot = await readSnapshot().catch(() => snapshot);
