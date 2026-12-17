@@ -1,5 +1,6 @@
 import { signQuery } from "./wbi.mjs";
 import { parseRetryAfter, waitUntil } from "./recovery.mjs";
+import { desktop } from "./desktop.mjs";
 
 const sourcePatterns = ["https://space.bilibili.com/*", "https://www.bilibili.com/*"];
 const connectionFailures = new Set(["tab", "sleeping", "permission"]);
@@ -35,6 +36,10 @@ function deniedTab() {
 }
 
 export async function connectToBili(signal) {
+  if (desktop) {
+    const api = new BiliClient(null);
+    return { api, currentAccount: await api.identify(signal) };
+  }
   const [current, matches] = await Promise.all([
     chrome.tabs.getCurrent(), chrome.tabs.query({ url: sourcePatterns })
   ]);
@@ -69,9 +74,9 @@ export async function connectToBili(signal) {
   throw failure;
 }
 
-// Chrome serializes this function and runs it in the Bilibili tab's isolated world.
-// It has no access to this module's variables and never returns cookie values.
-async function requestInPage(operation, payload) {
+// Runs in a Bilibili page in both builds. Keep it self-contained and return only
+// the fields used by the tool.
+export async function requestInPage(operation, payload) {
   if (!["https://www.bilibili.com", "https://space.bilibili.com"].includes(location.origin)) {
     return { problem: "tab" };
   }
@@ -189,13 +194,14 @@ async function requestInPage(operation, payload) {
 
 export function responseData(reply, operation) {
   if (reply?.problem === "tab" || !reply) {
-    throw new BiliError("请保留已登录的 B 站网页，再回到扩展继续。", "tab");
+    throw new BiliError(desktop ? "B 站连接已断开，请检查登录后重试。"
+      : "请保留已登录的 B 站网页，再回到扩展继续。", "tab");
   }
   if (reply.problem === "account") {
     throw new BiliError("当前 B 站账号与扫描账号不同，或登录已失效。", "account");
   }
   if (reply.problem === "login" || reply.status === 401 || [-101, -111].includes(reply.code)) {
-    throw new BiliError("请在 B 站重新登录，再回到扩展继续。", "account");
+    throw new BiliError(desktop ? "请在 B 站重新登录。" : "请在 B 站重新登录，再回到扩展继续。", "account");
   }
   if (reply.problem === "network") {
     throw new BiliError("连接 B 站失败或请求超时。请检查网页能否正常打开，再继续。", "network");
@@ -239,12 +245,14 @@ export class BiliClient {
     await waitUntil(this.nextRequestAt, signal);
     signal?.throwIfAborted();
     this.nextRequestAt = Date.now() + (operation === "unfollow" ? 1600 : this.readDelay);
+    const args = { ...payload, owner: this.owner };
+    if (desktop) return responseData(await desktop.request(operation, args), operation);
     let results;
     try {
       results = await chrome.scripting.executeScript({
         target: { tabId: this.tabId },
         func: requestInPage,
-        args: [operation, { ...payload, owner: this.owner }]
+        args: [operation, args]
       });
     } catch (error) {
       signal?.throwIfAborted();

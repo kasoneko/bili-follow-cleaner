@@ -1,10 +1,12 @@
 import { BiliError, connectToBili } from "./bilibili.mjs";
+import { desktop } from "./desktop.mjs";
 import {
   daysSince, matchesFilter, readSnapshot, resetSnapshot,
   reviewReason, scanWithRecovery, unfollowSelected
 } from "./scan.mjs";
 
 const pageSize = 20;
+const loginUrl = "https://passport.bilibili.com/login";
 const $ = id => document.getElementById(id);
 const daysInputs = [...document.querySelectorAll("input[name=days]")];
 const viewButtons = [...document.querySelectorAll("[data-view]")];
@@ -108,10 +110,11 @@ function renderTask(scan, rows) {
     }
   } else if (connecting) {
     title = "正在连接 B 站";
-    detail = "请保留已登录的 B 站网页。";
+    detail = desktop ? "正在检查本机登录状态。" : "请保留已登录的 B 站网页。";
   } else if (!account) {
     title = "尚未连接 B 站";
-    detail = "打开已登录的 B 站网页，再回到此页检查登录。";
+    detail = desktop ? "在 B 站官网完成登录后，点「返回助手并检查登录」。"
+      : "打开已登录的 B 站网页，再回到此页检查登录。";
   } else if (!scan) {
     title = active ? "正在读取关注列表" : "准备扫描";
     detail = "扫描较多账号时，可以暂停并从进度处继续。";
@@ -132,7 +135,7 @@ function renderTask(scan, rows) {
     if (!scan.listComplete) {
       detail = `B 站报告 ${num.format(scan.total)} 个关注，本次读到 ${num.format(rows.length)} 个。`;
     } else if (active) {
-      detail = "保留此页和 B 站网页，扫描进度会自动保存。";
+      detail = desktop ? "扫描进度会自动保存在本机。" : "保留此页和 B 站网页，扫描进度会自动保存。";
     } else if (scan.phase === "done") {
       detail = "完成于 " + dateTime.format(scan.finishedAt);
     } else {
@@ -158,10 +161,11 @@ function renderTask(scan, rows) {
   $("scan-button").disabled = connecting || !!pending || (!active && cooling > 0);
   $("scan-button").textContent = active?.mode === "batch" ? "停止取关"
     : active ? "暂停扫描"
-    : !account ? "检查登录"
+    : !account ? (desktop ? "去 B 站登录" : "检查登录")
     : !scan ? "开始扫描"
     : scan.phase === "done" ? "重新扫描" : "继续扫描";
-  $("restart").hidden = !scan || scan.phase === "done" || !!active;
+  $("restart").hidden = scan ? scan.phase === "done" || !!active : !desktop || !!account;
+  $("restart").textContent = !account && desktop ? "检查登录" : "重新扫描";
   $("restart").disabled = connecting || cooling > 0;
   const previousBatch = !batch && !active ? scan?.batch : null;
   const previousText = previousBatch
@@ -299,7 +303,7 @@ function renderResults(scan, rows) {
     emptyDetail = "可以试试其他昵称或 UID。";
   } else if (active?.mode === "scan") {
     emptyTitle = "结果会陆续显示";
-    emptyDetail = "扩展正在读取关注列表或检查更新。";
+    emptyDetail = "正在读取关注列表或检查更新。";
   } else if (scan) {
     emptyTitle = view === "matched" ? "暂无符合条件的账号" : "暂无待核对账号";
     emptyDetail = scan.phase === "done"
@@ -315,7 +319,7 @@ function render() {
   const scan = visibleScan();
   const rows = scan ? [...snapshot.rows.values()] : [];
   $("account-button").classList.toggle("connected", !!account);
-  $("account-name").textContent = account?.name || (connecting ? "连接 B 站中" : "打开 B 站");
+  $("account-name").textContent = account?.name || (connecting ? "连接 B 站中" : desktop ? "去 B 站登录" : "打开 B 站");
   $("account-button").title = account ? "打开我的 B 站关注页" : "打开 B 站登录";
   $("only-one-way").disabled = active?.mode === "batch";
   daysInputs.forEach(input => { input.disabled = active?.mode === "batch"; });
@@ -336,8 +340,12 @@ async function refreshAccount() {
     if (notice?.connection) showNotice(null);
   } catch (error) {
     setAccount(null);
-    showNotice(error.message, error.kind !== "account" && error.kind !== "tab");
-    notice.connection = true;
+    if (desktop && error.kind === "account") {
+      showNotice(null);
+    } else {
+      showNotice(error.message, error.kind !== "account" && error.kind !== "tab");
+      notice.connection = true;
+    }
   } finally {
     connecting = false;
     lastConnect = Date.now();
@@ -354,7 +362,8 @@ async function operate(mode, task) {
   render();
   try {
     await navigator.locks.request("bili-follow-cleaner", { ifAvailable: true }, async lock => {
-      if (!lock) throw new BiliError("另一个扩展页面正在操作。请回到那个页面查看进度。");
+      if (!lock) throw new BiliError(desktop ? "助手正在处理另一项操作，请稍后再试。"
+        : "另一个扩展页面正在操作。请回到那个页面查看进度。");
       snapshot = await readSnapshot();
       if (cooldownSeconds()) throw new BiliError("请等 B 站限流冷却结束后再继续。", "throttled");
       const { api, currentAccount } = await connectToBili(controller.signal);
@@ -371,7 +380,7 @@ async function operate(mode, task) {
         : cooldownSeconds() ? "自动续扫已取消。冷却结束后可手动继续。" : "扫描已暂停，可以随时继续。");
     } else {
       if (["account", "tab", "sleeping", "permission"].includes(error.kind)) setAccount(null);
-      showNotice(error.message || "扩展遇到错误，请重试。", true);
+      showNotice(error.message || "操作遇到错误，请重试。", true);
     }
     snapshot = await readSnapshot().catch(() => snapshot);
   } finally {
@@ -435,14 +444,20 @@ $("scan-button").addEventListener("click", () => {
     render();
   } else if (account) {
     void beginScan(false);
+  } else if (desktop) {
+    desktop.open(loginUrl);
   } else {
     void refreshAccount();
   }
 });
-$("restart").addEventListener("click", () => { void beginScan(true); });
+$("restart").addEventListener("click", () => {
+  if (account) void beginScan(true);
+  else void refreshAccount();
+});
 $("account-button").addEventListener("click", () => {
-  const url = account ? "https://space.bilibili.com/" + account.uid + "/relation/follow" : "https://www.bilibili.com/";
-  void chrome.tabs.create({ url });
+  const followUrl = account ? "https://space.bilibili.com/" + account.uid + "/relation/follow" : null;
+  if (desktop) desktop.open(followUrl ?? loginUrl);
+  else void chrome.tabs.create({ url: followUrl ?? "https://www.bilibili.com/" });
 });
 daysInputs.forEach(input => input.addEventListener("change", changedFilter));
 $("only-one-way").addEventListener("change", changedFilter);
@@ -485,7 +500,8 @@ $("confirm-dialog").addEventListener("close", finishConfirmation);
 window.addEventListener("focus", () => {
   if (Date.now() - lastConnect >= 2200) void refreshAccount();
 });
-chrome.storage.onChanged.addListener((_changes, area) => {
+desktop?.onReturn(() => { void refreshAccount(); });
+globalThis.chrome?.storage?.onChanged.addListener((_changes, area) => {
   if (area === "local" && !active && !connecting) {
     void readSnapshot().then(current => {
       if (active || connecting) return;

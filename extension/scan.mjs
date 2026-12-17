@@ -1,4 +1,5 @@
 import { BiliError, normalizeId } from "./bilibili.mjs";
+import { desktop } from "./desktop.mjs";
 import { scanBackoff, waitUntil } from "./recovery.mjs";
 
 export const DAY = 86_400_000;
@@ -11,7 +12,7 @@ const ignoredDynamicTypes = new Set([
 ]);
 
 export async function readSnapshot() {
-  const data = await chrome.storage.local.get(null);
+  const data = await (desktop?.storage ?? chrome.storage.local).get(null);
   const scan = data[scanKey] ?? null;
   const rows = new Map();
   if (scan) {
@@ -32,6 +33,10 @@ export async function resetSnapshot(account) {
     total: null,
     listComplete: false
   };
+  if (desktop) {
+    await desktop.storage.reset(scanKey, scan);
+    return { scan, rows: new Map() };
+  }
   const data = await chrome.storage.local.get(null);
   await chrome.storage.local.remove(Object.keys(data).filter(key => key.startsWith(rowKey)));
   await saveSnapshot(scan);
@@ -41,7 +46,7 @@ export async function resetSnapshot(account) {
 export async function saveSnapshot(scan, changes = []) {
   const update = { [scanKey]: scan };
   for (const row of changes) update[rowKey + row.mid] = row;
-  await chrome.storage.local.set(update);
+  await (desktop?.storage ?? chrome.storage.local).set(update);
 }
 
 export function daysSince(activity) {
