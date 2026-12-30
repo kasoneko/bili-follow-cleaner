@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { BiliError, normalizeId } from "../extension/bilibili.mjs";
 import { signQuery } from "../extension/wbi.mjs";
 import {
-  DAY, checkActivity, daysSince, matchesFilter, reviewReason, scanFollowings, unfollowSelected
+  DAY, batchCandidate, checkActivity, daysSince, matchesFilter, reviewReason, scanFollowings, unfollowSelected
 } from "../extension/scan.mjs";
 
 const now = Date.now();
@@ -176,4 +176,61 @@ test("does not send a write when stopped during relationship lookup", async () =
   const args = options({ ids: ["1"], days: 30, onlyOneWay: true, signal: stop.signal });
   await assert.rejects(() => unfollowSelected(api, state, args), { name: "AbortError" });
   assert.equal(state.rows.get("1").removal, undefined);
+});
+
+const uncertain = (mid, attribute = 2, checkedAt = now) => ({
+  mid, name: "UP " + mid, attribute,
+  activity: { kind: "unknown", checkedAt, reason: "Unknown activity" }
+});
+
+test("review removal accepts explicitly selected unknown dates but still verifies relationship", async () => {
+  const state = newSnapshot();
+  const entries = [uncertain("1"), uncertain("2", null), uncertain("3"),
+    uncertain("4"), uncertain("5"), row("6", 90, null), row("7", 90)];
+  for (const entry of entries) state.rows.set(entry.mid, entry);
+  assert.ok(batchCandidate(entries[0], 30, true, "review"));
+  assert.ok(!batchCandidate(entries[0], 30, true, "matched"));
+  assert.ok(!batchCandidate(entries[6], 30, true, "review"));
+  const sent = [];
+  const api = {
+    relation: async mid => ({ "1": 2, "2": 2, "3": 6, "4": null, "5": 0, "6": 2 }[mid]),
+    unfollow: async mid => sent.push(mid)
+  };
+  await unfollowSelected(api, state, options({ ids: ["1", "2", "3", "4", "5", "6"], days: 30, onlyOneWay: true, view: "review" }));
+  assert.deepEqual(sent, ["1", "2", "6"]);
+  assert.equal(state.scan.batch.removed, 3);
+  assert.equal(state.scan.batch.skipped, 3);
+  assert.equal(state.rows.get("5").removal, "gone");
+  assert.equal(state.rows.get("7").removal, undefined);
+  assert.ok(!batchCandidate(state.rows.get("1"), 30, true, "review"));
+  await unfollowSelected(api, state, options({ ids: ["3"], days: 30, onlyOneWay: false, view: "review" }));
+  assert.deepEqual(sent, ["1", "2", "6", "3"]);
+});
+
+test("review removal rechecks stale dates and only permits continued uncertainty or completed inactivity", async () => {
+  const state = newSnapshot();
+  for (const id of ["1", "2", "3", "4"]) state.rows.set(id, uncertain(id, 2, now - 7200000));
+  const sent = [];
+  const api = {
+    relation: async () => 2,
+    dynamics: async mid => mid === "1" ? timeline() : timeline(dynamic(mid, mid === "2" ? 0 : mid === "3" ? 10 : 100)),
+    videos: async () => videos(),
+    unfollow: async mid => sent.push(mid)
+  };
+  await unfollowSelected(api, state, options({ ids: ["1", "2", "3", "4"], days: 30, onlyOneWay: true, view: "review" }));
+  assert.deepEqual(sent, ["1", "4"]);
+  assert.equal(state.scan.batch.skipped, 2);
+  assert.equal(state.rows.get("2").activity.kind, "recent");
+  assert.equal(state.rows.get("3").activity.kind, "known");
+});
+
+test("review removal rejects mixed categories and duplicate selections before any writes", async () => {
+  const state = newSnapshot();
+  state.rows.set("1", uncertain("1"));
+  state.rows.set("2", row("2", 90));
+  const api = { relation: async () => { throw new Error("must not query"); } };
+  for (const ids of [["1", "2"], ["1", "1"]]) {
+    await assert.rejects(() => unfollowSelected(api, state, options({ ids, days: 30, onlyOneWay: true, view: "review" })), BiliError);
+  }
+  assert.equal(state.scan.batch, undefined);
 });

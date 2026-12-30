@@ -70,6 +70,14 @@ export function reviewReason(row, days, onlyOneWay) {
   return "";
 }
 
+// Only explicitly selected rows may be submitted from the review view.
+// An unknown update time is not proof of inactivity; the confirmation says so.
+export function batchCandidate(row, days, onlyOneWay, view = "matched") {
+  if (view === "matched") return matchesFilter(row, days, onlyOneWay);
+  if (view === "review") return Boolean(reviewReason(row, days, onlyOneWay));
+  return false;
+}
+
 function publishedAt(epoch, latestAllowed) {
   const seconds = typeof epoch === "number" || typeof epoch === "string" ? Number(epoch) : NaN;
   const stamp = seconds * 1000;
@@ -264,8 +272,13 @@ export async function scanWithRecovery(api, snapshot, options) {
 }
 
 export async function unfollowSelected(api, snapshot, options) {
-  const { ids, days, onlyOneWay, signal, onProgress, save = saveSnapshot } = options;
+  const { ids, days, onlyOneWay, view = "matched", signal, onProgress, save = saveSnapshot } = options;
   const { scan, rows } = snapshot;
+  // Reject stale, duplicate or invalid selections before performing any writes.
+  if (!scan || new Set(ids).size !== ids.length || ids.some(mid => {
+    const row = rows.get(mid);
+    return !row || !batchCandidate(row, days, onlyOneWay, view);
+  })) throw new BiliError("筛选结果已变化。请重新勾选本次要取关的账号。");
   const batch = {
     total: ids.length, removed: 0, skipped: 0, skippedNames: [],
     pending: null, finished: false
@@ -285,7 +298,7 @@ export async function unfollowSelected(api, snapshot, options) {
     for (const mid of ids) {
       signal?.throwIfAborted();
       const row = rows.get(mid);
-      if (!row || !matchesFilter(row, days, onlyOneWay)) {
+      if (!row || !batchCandidate(row, days, onlyOneWay, view)) {
         throw new BiliError("筛选结果已变化。请重新勾选本次要取关的账号。");
       }
 
@@ -302,7 +315,10 @@ export async function unfollowSelected(api, snapshot, options) {
       }
       if (Date.now() - row.activity.checkedAt >= 60 * 60_000) {
         row.activity = await checkActivity(api, mid, signal);
-        if (!matchesFilter(row, days, onlyOneWay)) {
+        // A review selection explicitly accepts an unknown activity time,
+        // but never a known recent update or an unverified follow relationship.
+        if (!matchesFilter(row, days, onlyOneWay)
+            && !(view === "review" && row.activity.kind === "unknown")) {
           await skip(row, "更新时间已变化或待核对");
           continue;
         }

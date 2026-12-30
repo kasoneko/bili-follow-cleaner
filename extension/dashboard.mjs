@@ -1,7 +1,7 @@
 import { BiliError, connectToBili } from "./bilibili.mjs";
 import { desktop } from "./desktop.mjs";
 import {
-  daysSince, matchesFilter, readSnapshot, resetSnapshot,
+  batchCandidate, daysSince, matchesFilter, readSnapshot, resetSnapshot,
   reviewReason, scanWithRecovery, unfollowSelected
 } from "./scan.mjs";
 
@@ -26,7 +26,7 @@ let notice = null;
 let view = "matched";
 let page = 1;
 let shown = [];
-let matches = [];
+let selectable = [];
 let pageCount = 1;
 let confirmed = null;
 let cooldownClock = null;
@@ -44,7 +44,7 @@ function options() {
 }
 
 function canSelect() {
-  return account && !active && !connecting && !cooldownSeconds() && view === "matched";
+  return account && !active && !connecting && !cooldownSeconds();
 }
 
 function cooldownSeconds() {
@@ -203,13 +203,11 @@ function personCell(row) {
 function rowElement(row, reason) {
   const element = node("tr");
   const checkCell = node("td", "check-cell");
-  if (view === "matched") {
-    const check = node("input");
-    check.type = "checkbox";
-    check.dataset.mid = row.mid;
-    check.setAttribute("aria-label", "选择 " + row.name);
-    checkCell.append(check);
-  }
+  const check = node("input");
+  check.type = "checkbox";
+  check.dataset.mid = row.mid;
+  check.setAttribute("aria-label", "选择 " + row.name);
+  checkCell.append(check);
   const who = node("td");
   who.append(personCell(row));
 
@@ -242,7 +240,6 @@ function renderSelection() {
   const enabled = !!canSelect();
   const pageSelection = shown.filter(row => selected.has(row.mid)).length;
   const pageCheck = $("select-page");
-  pageCheck.hidden = view === "review";
   pageCheck.disabled = !enabled || shown.length === 0;
   pageCheck.checked = shown.length > 0 && pageSelection === shown.length;
   pageCheck.indeterminate = pageSelection > 0 && pageSelection < shown.length;
@@ -252,9 +249,8 @@ function renderSelection() {
     checkbox.closest("tr").classList.toggle("is-selected", checkbox.checked);
   }
 
-  $("select-all").hidden = view === "review";
-  $("select-all").disabled = !enabled || matches.length === 0;
-  $("select-all").textContent = matches.length > 0 && selected.size === matches.length
+  $("select-all").disabled = !enabled || selectable.length === 0;
+  $("select-all").textContent = selectable.length > 0 && selected.size === selectable.length
     ? "取消全选" : "全选筛选结果";
   $("batch-button").disabled = !enabled || selected.size === 0;
   $("batch-button").textContent = "批量取关" + (selected.size ? `（${num.format(selected.size)}）` : "");
@@ -273,15 +269,18 @@ function renderResults(scan, rows) {
 
   const query = $("search").value.trim().toLocaleLowerCase("zh-CN");
   const contains = row => !query || row.name.toLocaleLowerCase("zh-CN").includes(query) || row.mid.includes(query);
-  matches = candidates.filter(contains);
-  const results = view === "matched" ? matches : [...review.keys()].filter(contains);
+  const results = (view === "matched" ? candidates : [...review.keys()]).filter(contains);
+  selectable = results;
+  // Remove selections that are no longer in the current view/search after a refresh.
+  const eligibleIds = new Set(selectable.map(row => row.mid));
+  for (const mid of selected) if (!eligibleIds.has(mid)) selected.delete(mid);
   pageCount = Math.max(1, Math.ceil(results.length / pageSize));
   page = Math.min(page, pageCount);
   shown = results.slice((page - 1) * pageSize, page * pageSize);
 
   $("result-detail").textContent = view === "matched"
     ? "按最近可见的动态或视频投稿计算，门槛为 " + days + " 天。"
-    : "这里列出更新时间或关注关系待核对的账号。";
+    : "这里的更新时间或关注关系尚未核实。请自行核对后勾选，支持批量取关。";
   $("matches-count").textContent = num.format(candidates.length);
   $("review-count").textContent = num.format(review.size);
   viewButtons.forEach(button => button.setAttribute("aria-pressed", String(button.dataset.view === view)));
@@ -410,11 +409,12 @@ function beginScan(forceNew) {
 
 function previewBatch() {
   if (!canSelect() || !selected.size) return;
-  const chosen = matches.filter(row => selected.has(row.mid));
+  const chosen = selectable.filter(row => selected.has(row.mid));
   if (!chosen.length) return;
   const criteria = options();
-  confirmed = { ...criteria, ids: chosen.map(row => row.mid) };
-  $("confirm-detail").textContent = `将逐个取关你勾选的 ${num.format(chosen.length)} 个账号。`;
+  confirmed = { ...criteria, view, owner: account.uid, scanId: visibleScan()?.id, ids: chosen.map(row => row.mid) };
+  $("confirm-detail").textContent = `将逐个取关你勾选的 ${num.format(chosen.length)} 个账号。`
+    + (view === "review" ? " 这些账号的更新时间或关注关系尚不明确，不代表已停更。请核对名单后再确认；取关前仍会检查关注关系。" : "");
   $("confirm-names").replaceChildren(...chosen.map(row => node("li", "", row.name + " · " + row.mid)));
   $("confirm-button").textContent = `确认取关（${num.format(chosen.length)}）`;
   const dialog = $("confirm-dialog");
@@ -426,11 +426,16 @@ function finishConfirmation() {
   const choice = confirmed;
   confirmed = null;
   if (!choice || $("confirm-dialog").returnValue !== "confirm") return;
+  if (!canSelect() || choice.owner !== account.uid || choice.scanId !== visibleScan()?.id) {
+    showNotice("账号或扫描列表已变化。请重新勾选想取关的账号。", true);
+    render();
+    return;
+  }
   selected.clear();
   void operate("batch", async (api, signal) => {
-    if (!visibleScan() || choice.ids.some(mid => {
+    if (choice.scanId !== visibleScan()?.id || choice.owner !== account.uid || choice.ids.some(mid => {
       const row = snapshot.rows.get(mid);
-      return !row || !matchesFilter(row, choice.days, choice.onlyOneWay);
+      return !row || !batchCandidate(row, choice.days, choice.onlyOneWay, choice.view);
     })) throw new BiliError("列表已发生变化。请重新勾选想取关的账号。");
     await unfollowSelected(api, snapshot, {
       ...choice, signal, onProgress: () => { active.ready = true; render(); }
@@ -491,8 +496,8 @@ $("select-page").addEventListener("change", event => {
 });
 $("select-all").addEventListener("click", () => {
   if (!canSelect()) return;
-  if (matches.length === selected.size) selected.clear();
-  else matches.forEach(row => selected.add(row.mid));
+  if (selectable.length === selected.size) selected.clear();
+  else selectable.forEach(row => selected.add(row.mid));
   renderSelection();
 });
 $("batch-button").addEventListener("click", previewBatch);
@@ -509,7 +514,7 @@ globalThis.chrome?.storage?.onChanged.addListener((_changes, area) => {
       const { days, onlyOneWay } = options();
       for (const mid of selected) {
         const row = snapshot.rows.get(mid);
-        if (!row || !matchesFilter(row, days, onlyOneWay)) selected.delete(mid);
+        if (!row || !batchCandidate(row, days, onlyOneWay, view)) selected.delete(mid);
       }
       render();
     }).catch(() => {});
