@@ -2,8 +2,8 @@
 
 读取你在 B 站的关注列表，筛出长时间没更新的账号，供你勾选并批量取关。提供 Windows 单文件版和 Chrome / Edge 扩展。
 
-- [下载 Windows 单文件 EXE](https://github.com/kasoneko/bili-follow-cleaner/releases/download/v1.2.0/BiliFollowCleaner-win-x64.exe)
-- [下载 Chrome / Edge 扩展 ZIP](https://github.com/kasoneko/bili-follow-cleaner/releases/download/v1.1.0/bili-follow-cleaner-v1.1.0.zip)
+- [下载 Windows 单文件 EXE](https://github.com/kasoneko/bili-follow-cleaner/releases/download/v1.2.1/BiliFollowCleaner-win-x64.exe)
+- [下载 Chrome / Edge 扩展 ZIP](https://github.com/kasoneko/bili-follow-cleaner/releases/download/v1.2.1/bili-follow-cleaner-v1.2.1.zip)
 
 ![扩展中的关注筛选结果，使用模拟账户和模拟关注](docs/results-demo.png)
 
