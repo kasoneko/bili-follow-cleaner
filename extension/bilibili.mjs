@@ -110,6 +110,38 @@ export async function requestInPage(operation, payload) {
         gaia_source: "main_web", web_location: "333.1387"
       };
       break;
+    case "specialIds":
+      url.pathname = "/x/relation/tag/special";
+      if (!accountCookie || accountCookie !== payload.owner) return { problem: "account" };
+      break;
+    case "specialPage":
+      url.pathname = "/x/relation/tag";
+      if (!accountCookie || accountCookie !== payload.owner) return { problem: "account" };
+      query = { tagid: "-10", pn: payload.page, ps: 50, order_type: "" };
+      break;
+    case "userTags":
+      url.pathname = "/x/relation/tag/user";
+      if (!accountCookie || accountCookie !== payload.owner) return { problem: "account" };
+      query = { fid: payload.mid };
+      break;
+    case "removeSpecial": {
+      if (!accountCookie || accountCookie !== payload.owner) return { problem: "account" };
+      const csrf = getCookie("bili_jct");
+      if (!/^[a-f\d]{32}$/i.test(csrf)) return { problem: "login" };
+      // One UID, only its freshly checked custom groups (or the default group).
+      // Never call relation/modify, which would change the follow relationship.
+      if (typeof payload.mid !== "string" || !/^[1-9]\d{0,19}$/.test(payload.mid)
+          || payload.mid === payload.owner || !Array.isArray(payload.tags) || !payload.tags.length
+          || payload.tags.some(tag => typeof tag !== "string" || !/^(0|[1-9]\d{0,19})$/.test(tag))
+          || new Set(payload.tags).size !== payload.tags.length
+          || (payload.tags.includes("0") && payload.tags.length !== 1)) return { problem: "request" };
+      url.pathname = "/x/relation/tags/addUsers";
+      options.method = "POST";
+      options.body = new URLSearchParams({
+        fids: payload.mid, tagids: payload.tags.join(","), csrf
+      });
+      break;
+    }
     case "dynamic":
       url.pathname = "/x/polymer/web-dynamic/v1/feed/space";
       query = payload.query;
@@ -160,9 +192,18 @@ export async function requestInPage(operation, payload) {
       result.data = {
         total: data?.total,
         list: Array.isArray(data?.list) ? data.list.map(item => ({
-          mid: item?.mid, name: item?.uname, attribute: item?.attribute
+          mid: item?.mid, name: item?.uname, attribute: item?.attribute, special: item?.special, tag: item?.tag
         })) : data?.list
       };
+    } else if (operation === "specialIds") {
+      result.data = Array.isArray(data) ? data : null;
+    } else if (operation === "specialPage") {
+      result.data = Array.isArray(data) ? data.map(item => ({
+        mid: item?.mid, name: item?.uname, attribute: item?.attribute
+      })) : null;
+    } else if (operation === "userTags") {
+      result.data = data && typeof data === "object" && !Array.isArray(data)
+        && Object.values(data).every(name => typeof name === "string") ? Object.keys(data) : null;
     } else if (operation === "dynamic") {
       result.data = {
         more: data?.has_more,
@@ -184,7 +225,7 @@ export async function requestInPage(operation, payload) {
           ? data.archives.map(item => ({ published: item?.pubdate })) : data?.archives
       };
     } else if (operation === "relation") {
-      result.data = { attribute: data?.attribute };
+      result.data = { attribute: data?.attribute, special: data?.special, tag: data?.tag };
     }
     return result;
   } catch {
@@ -244,7 +285,7 @@ export class BiliClient {
   async request(operation, payload = {}, signal) {
     await waitUntil(this.nextRequestAt, signal);
     signal?.throwIfAborted();
-    this.nextRequestAt = Date.now() + (operation === "unfollow" ? 1600 : this.readDelay);
+    this.nextRequestAt = Date.now() + (["unfollow", "removeSpecial"].includes(operation) ? 1600 : this.readDelay);
     const args = { ...payload, owner: this.owner };
     if (desktop) return responseData(await desktop.request(operation, args), operation);
     let results;
@@ -286,6 +327,26 @@ export class BiliClient {
 
   follows(page, signal) {
     return this.request("follows", { page }, signal);
+  }
+
+  specialIds(signal) {
+    return this.request("specialIds", {}, signal);
+  }
+
+  specialPage(page, signal) {
+    return this.request("specialPage", { page }, signal);
+  }
+
+  relationDetails(mid, signal) {
+    return this.request("relation", { mid }, signal);
+  }
+
+  userTags(mid, signal) {
+    return this.request("userTags", { mid }, signal);
+  }
+
+  removeSpecial(mid, tags, signal) {
+    return this.request("removeSpecial", { mid, tags }, signal);
   }
 
   dynamics(mid, offset, signal) {

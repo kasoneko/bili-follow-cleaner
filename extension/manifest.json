@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "B 站关注清理助手",
   "version": "1.2.1",
-  "description": "按最近动态、投稿和互关状态筛选 B 站关注，勾选后批量取关。",
+  "description": "按停更和互关筛选 B 站关注，支持批量取关与取消特别关注（保留关注）。",
   "minimum_chrome_version": "116",
   "permissions": ["scripting", "storage"],
   "host_permissions": [

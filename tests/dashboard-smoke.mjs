@@ -25,15 +25,35 @@ for(let n=1;n<=23;n++){
   storage["follow-v1-"+mid]=row;
 }
 window.sent=[];
+window.specialSent=[];
+window.specialFail=true;
+const specialRecords = new Map([
+  ["201", { attribute:2, groups:["-10","17","42"] }],
+  ["202", { attribute:6, groups:["-10"] }],
+  ["203", { attribute:2, groups:["-10","18"] }]
+]);
 const tab={id:1,url:"https://www.bilibili.com/",windowId:1,status:"complete"};
 Object.assign(window.chrome ?? (window.chrome={}), {
   tabs:{getCurrent:async()=>({windowId:1}),query:async()=>[tab],get:async()=>tab},
   permissions:{contains:async()=>true},
-  storage:{local:{get:async()=>structuredClone(storage),set:async entries=>Object.assign(storage,structuredClone(entries))},onChanged:{addListener(){}}},
+  storage:{local:{get:async()=>structuredClone(storage),set:async entries=>Object.assign(storage,structuredClone(entries)),remove:async keys=>keys.forEach(key=>delete storage[key])},onChanged:{addListener(){}}},
   scripting:{executeScript:async ({args:[op,payload]})=>{
     let data;
     if(op==="account")data={isLogin:true,mid:70001,name:"Mock"};
-    else if(op==="relation")data={attribute:payload.mid==="102"?6:2};
+    else if(op==="specialIds")data=[...specialRecords].filter(([mid,record])=>record.groups.includes("-10")).map(([mid])=>mid);
+    else if(op==="specialPage")data=[...specialRecords].filter(([mid,record])=>record.groups.includes("-10"))
+      .map(([mid,record])=>({mid,name:"特别 "+mid,attribute:record.attribute}));
+    else if(op==="userTags")data=specialRecords.get(payload.mid).groups;
+    else if(op==="removeSpecial"){
+      specialSent.push({mid:payload.mid,tags:[...payload.tags]});
+      if (payload.mid==="203" && window.specialFail) {data={};}
+      else {specialRecords.get(payload.mid).groups=payload.tags.filter(tag=>tag!=="0");data={};}
+    }
+    else if(op==="relation"){
+      const special=specialRecords.get(payload.mid);
+      data=special?{attribute:special.attribute,special:Number(special.groups.includes("-10")),tag:special.groups}
+        :{attribute:payload.mid==="102"?6:2};
+    }
     else if(op==="unfollow"){sent.push(payload.mid);data={};}
     else throw Error("Unexpected operation: "+op);
     return [{result:{code:0,data}}];
@@ -75,6 +95,55 @@ try {
  $("select-all").click();$("batch-button").click();await closeDialog("confirm");
  await wait(()=>$("notice").textContent.includes("成功 0") && $("notice").textContent.includes("已互关"));
  check(sent.length===1,"mutual protected");
+ document.querySelector('[data-mode=special]').click();
+ await wait(()=>$("scan-button").textContent==="扫描特别关注"&&!$("scan-button").disabled);
+ check($("inactive-rules").hidden,"special mode isolates inactivity filters");
+ check($("batch-button").disabled,"no special operation using old inactive results");
+ $("scan-button").click();
+ await wait(()=>$("special-number").textContent==="3"&& !$("select-all").disabled);
+ check($("rows").textContent.includes("互关"),"mutual present in special view");
+ $("search").value="201";$("search").dispatchEvent(new Event("input"));
+ $("select-all").click();$("batch-button").click();
+ check($("confirm-names").children.length===1,"only selected UID");
+ check($("confirm-detail").textContent.includes("其它分组保持原样"),"special warning");
+ await closeDialog("cancel");await wait(()=>$("batch-button").textContent.includes("1"));
+ check(specialSent.length===0,"cancel no writes");
+ $("batch-button").click();await closeDialog("confirm");
+ await wait(()=>specialSent.length===1&&$("special-number").textContent==="2");
+ check(specialSent[0].mid==="201"&&specialSent[0].tags.join(",")==="17,42","keeps custom groups");
+ $("search").value="202";$("search").dispatchEvent(new Event("input"));
+ $("select-all").click();$("batch-button").click();await closeDialog("confirm");
+ await wait(()=>specialSent.length===2&&$("special-number").textContent==="1");
+ check(specialSent[1].mid==="202"&&specialSent[1].tags[0]==="0","mutual special becomes ordinary; default group");
+ check(sent.length===1,"special mode never calls unfollow");
+ document.querySelector('[data-mode=inactive]').click();
+ await wait(()=>!$("inactive-rules").hidden&&$("review-count").textContent==="20");
+ check($("batch-button").textContent.startsWith("批量取关"),"normal operation restored");
+ document.querySelector('[data-mode=special]').click();
+ await wait(()=>$("special-number").textContent==="1");
+ check($("batch-button").disabled,"special persisted; clears selections");
+ $("search").value="203";$("search").dispatchEvent(new Event("input"));
+ $("select-all").click();$("batch-button").click();await closeDialog("confirm");
+ await wait(()=>$("notice").textContent.includes("不可再次勾选"));
+ check(specialSent.length===3,"pending result recorded once");
+ check($("rows").textContent.includes("待确认"),"pending row stays visible");
+ check($("rows").querySelector("input[data-mid]").disabled,"pending checkbox disabled in search");
+ check($("select-page").disabled&&$("select-all").disabled&&$("batch-button").disabled,"no retry using bulk selection");
+ $("search").value="";$("search").dispatchEvent(new Event("input"));
+ check($("rows").querySelector("input[data-mid]").disabled,"pending checkbox stays disabled without search");
+ check($("select-page").disabled&&$("select-all").disabled,"pending excluded from all selectors");
+ document.querySelector('[data-mode=inactive]').click();
+ await wait(()=>$("batch-button").textContent.startsWith("批量取关"));
+ document.querySelector('[data-mode=special]').click();
+ await wait(()=>$("notice").textContent.includes("不可再次勾选"));
+ check($("rows").querySelector("input[data-mid]").disabled,"pending persisted");
+ window.specialFail=false;
+ $("scan-button").click();
+ await wait(()=>$("special-number").textContent==="1"&&!$("select-all").disabled);
+ check(!$("rows").querySelector("input[data-mid]").disabled,"fresh complete scan unlocks pending row");
+ $("select-page").click();$("batch-button").click();await closeDialog("confirm");
+ await wait(()=>$("special-number").textContent==="0"&&specialSent.length===4);
+ check(sent.length===1,"retry doesn't unfollow");
  await fetch("/result",{method:"POST",body:"PASS"});
 } catch(e){await fetch("/result",{method:"POST",body:"FAIL "+e.message});}`;
 let finish; const result=new Promise(resolve=>{finish=resolve;});
@@ -97,13 +166,13 @@ try{
   const child=spawn(chromePath,["--headless=new","--disable-gpu","--no-first-run","--no-default-browser-check","--user-data-dir="+profile,"--remote-debugging-port=0",url],{windowsHide:true,stdio:"ignore"});
   let timer;
   try {
-    const reply=await Promise.race([result,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("Dashboard timeout")),45000);child.on("error",reject);child.on("exit",code=>reject(Error("Browser exited "+code)));})]);
+    const reply=await Promise.race([result,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("Dashboard timeout")),90000);child.on("error",reject);child.on("exit",code=>reject(Error("Browser exited "+code)));})]);
     assert.equal(reply,"PASS");
   } finally {
     clearTimeout(timer);
     if(child.exitCode===null){child.kill();await new Promise(resolve=>child.on("close",resolve));}
   }
-  console.log("Dashboard smoke passed: review pagination, search, cancellation, confirmed UID, and mutual protection.");
+  console.log("Dashboard smoke passed: review pagination, search, cancellation, confirmed UID, mutual protection, and independent special-follow management.");
 }finally{
   server.close();
   await rm(profile,{recursive:true,force:true,maxRetries:5,retryDelay:200});

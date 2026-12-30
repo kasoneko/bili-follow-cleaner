@@ -408,3 +408,9 @@ dialog::backdrop { background: #13203ca8; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
 }
+
+.mode-switch { display: flex; gap: 8px; padding: 16px 24px 0; flex-wrap: wrap; }
+.mode-switch button[aria-pressed=true] { background: var(--blue-faint); color: var(--blue-dark); border-color: var(--blue); }
+#special-rules { color: var(--ink); font-size: 14px; line-height: 1.6; }
+#special-count { align-items: center; gap: 6px; }
+@media (max-width: 620px) { .mode-switch { padding-inline: 15px; } }

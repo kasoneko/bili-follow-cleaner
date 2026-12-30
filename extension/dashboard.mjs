@@ -2,13 +2,14 @@ import { BiliError, connectToBili } from "./bilibili.mjs";
 import { desktop } from "./desktop.mjs";
 import {
   batchCandidate, daysSince, matchesFilter, readSnapshot, resetSnapshot,
-  reviewReason, scanWithRecovery, unfollowSelected
+  reviewReason, scanWithRecovery, unfollowSelected, specialCandidate, removeSpecialSelected
 } from "./scan.mjs";
 
 const pageSize = 20;
 const loginUrl = "https://passport.bilibili.com/login";
 const $ = id => document.getElementById(id);
 const daysInputs = [...document.querySelectorAll("input[name=days]")];
+const modeButtons = [...document.querySelectorAll("[data-mode]")];
 const viewButtons = [...document.querySelectorAll("[data-view]")];
 const num = new Intl.NumberFormat("zh-CN");
 const date = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeZone: "Asia/Shanghai" });
@@ -24,6 +25,8 @@ let lastConnect = 0;
 let active = null;
 let notice = null;
 let view = "matched";
+let mode = "inactive";
+const isSpecial = () => mode === "special";
 let page = 1;
 let shown = [];
 let selectable = [];
@@ -33,7 +36,7 @@ let cooldownClock = null;
 const selected = new Set();
 
 function visibleScan() {
-  return snapshot.scan?.owner === account?.uid ? snapshot.scan : null;
+  return snapshot.scan?.owner === account?.uid && (snapshot.scan?.mode ?? "inactive") === mode ? snapshot.scan : null;
 }
 
 function options() {
@@ -44,11 +47,12 @@ function options() {
 }
 
 function canSelect() {
-  return account && !active && !connecting && !cooldownSeconds();
+  return account && !active && !connecting && !cooldownSeconds()
+    && (!isSpecial() || visibleScan()?.listComplete === true && visibleScan()?.phase === "done");
 }
 
 function cooldownSeconds() {
-  const deadline = snapshot.scan?.cooldownUntil;
+  const deadline = Math.max(snapshot.scan?.cooldownUntil ?? 0, snapshot.sharedCooldownUntil ?? 0);
   return Number.isFinite(deadline) ? Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) : 0;
 }
 
@@ -101,7 +105,9 @@ function renderTask(scan, rows) {
   let title, detail, count = "", max = 0, progress = 0;
 
   if (active?.mode === "batch") {
-    title = active.controller.signal.aborted ? "正在停止取关" : "正在批量取关";
+    title = isSpecial()
+      ? active.controller.signal.aborted ? "正在停止取消特别关注" : "正在批量取消特别关注"
+      : active.controller.signal.aborted ? "正在停止取关" : "正在批量取关";
     detail = batch ? batchSummary(batch) : "正在核对当前 B 站账号。";
     if (batch) {
       max = batch.total;
@@ -123,15 +129,15 @@ function renderTask(scan, rows) {
     max = scan.total ?? 0;
     progress = rows.length;
     count = num.format(progress) + (scan.total === null ? " 个" : " / " + num.format(max));
-    detail = "正在分页读取当前账号的关注。";
+    detail = isSpecial() ? "正在读取当前账号的特别关注，不检查停更。" : "正在分页读取当前账号的关注。";
     if (!active) detail = "关注列表进度已保存在本机。";
   } else {
     if (scan.phase === "done") title = scan.listComplete ? "扫描完成" : "已扫描可读取的关注";
     else title = active ? "正在检查更新时间" : "扫描已暂停";
     if (active?.controller.signal.aborted) title = "正在暂停扫描";
     max = rows.length;
-    progress = done;
-    count = `${num.format(done)} / ${num.format(rows.length)} 个`;
+    progress = isSpecial() ? rows.length : done;
+    count = `${num.format(progress)} / ${num.format(rows.length)} 个`;
     if (!scan.listComplete) {
       detail = `B 站报告 ${num.format(scan.total)} 个关注，本次读到 ${num.format(rows.length)} 个。`;
     } else if (active) {
@@ -159,23 +165,25 @@ function renderTask(scan, rows) {
   $("task-progress").value = progress;
 
   $("scan-button").disabled = connecting || !!pending || (!active && cooling > 0);
-  $("scan-button").textContent = active?.mode === "batch" ? "停止取关"
+  $("scan-button").textContent = active?.mode === "batch" ? isSpecial() ? "停止取消特别关注" : "停止取关"
     : active ? "暂停扫描"
     : !account ? (desktop ? "去 B 站登录" : "检查登录")
-    : !scan ? "开始扫描"
+    : !scan ? isSpecial() ? "扫描特别关注" : "开始扫描"
     : scan.phase === "done" ? "重新扫描" : "继续扫描";
   $("restart").hidden = scan ? scan.phase === "done" || !!active : !desktop || !!account;
   $("restart").textContent = !account && desktop ? "检查登录" : "重新扫描";
   $("restart").disabled = connecting || cooling > 0;
   const previousBatch = !batch && !active ? scan?.batch : null;
   const previousText = previousBatch
-    ? (previousBatch.finished ? "上次取关 " : "上次取关中断 ") + batchSummary(previousBatch)
+    ? (previousBatch.finished && !previousBatch.pending ? "上次" + (isSpecial() ? "取消特别关注 " : "取关 ") : "上次" + (isSpecial() ? "取消特别关注待确认 " : "取关中断 ")) + batchSummary(previousBatch)
     : "";
   const skipped = previousBatch?.skippedNames?.length
     ? "。" + previousBatch.skippedNames.join("、") : "";
-  $("notice").hidden = !notice && !previousText;
-  $("notice").textContent = [notice?.text, previousText ? previousText + skipped : ""].filter(Boolean).join(" ");
-  $("notice").classList.toggle("warning", notice?.warning === true || !!previousBatch?.pending);
+  const locked = isSpecial() && !active ? rows.filter(row => row.special === true && row.specialStatus === "pending").length : 0;
+  const lockedText = locked ? `有 ${num.format(locked)} 个操作结果待确认的账号不可再次勾选，请核对后重新扫描。` : "";
+  $("notice").hidden = !notice && !previousText && !lockedText;
+  $("notice").textContent = [notice?.text, previousText ? previousText + skipped : "", lockedText].filter(Boolean).join(" ");
+  $("notice").classList.toggle("warning", notice?.warning === true || !!previousBatch?.pending || !!locked);
 }
 
 function node(tag, className, value) {
@@ -212,25 +220,30 @@ function rowElement(row, reason) {
   who.append(personCell(row));
 
   const age = node("td");
-  const ageLabel = row.activity.kind === "known" ? num.format(daysSince(row.activity)) + " 天" : "—";
-  age.append(node("strong", "age", ageLabel));
   const updated = node("td", "latest-column");
-  if (row.activity.kind === "known") {
-    const dateLabel = date.format(row.activity.lastAt);
-    updated.append(node("time", "", dateLabel));
-    const time = updated.firstElementChild;
-    time.dateTime = new Date(row.activity.lastAt).toISOString();
-    time.title = dateTime.format(row.activity.lastAt);
-    updated.append(node("small", "cell-subtext", reason || row.activity.source));
-    age.append(node("small", "cell-subtext mobile-update", reason || compactDate.format(row.activity.lastAt)));
+  if (isSpecial()) {
+    age.append(node("strong", "age", "特别关注"));
+    updated.append(node("span", "", row.specialStatus === "pending" ? "待确认 · 重新扫描后才可选择" : "保留原关注关系及其它分组"));
   } else {
-    updated.append(node("span", "review-message", reason));
-    age.append(node("small", "cell-subtext mobile-update review-message", reason));
+    const ageLabel = row.activity.kind === "known" ? num.format(daysSince(row.activity)) + " 天" : "—";
+    age.append(node("strong", "age", ageLabel));
+    if (row.activity.kind === "known") {
+      const dateLabel = date.format(row.activity.lastAt);
+      updated.append(node("time", "", dateLabel));
+      const time = updated.firstElementChild;
+      time.dateTime = new Date(row.activity.lastAt).toISOString();
+      time.title = dateTime.format(row.activity.lastAt);
+      updated.append(node("small", "cell-subtext", reason || row.activity.source));
+      age.append(node("small", "cell-subtext mobile-update", reason || compactDate.format(row.activity.lastAt)));
+    } else {
+      updated.append(node("span", "review-message", reason));
+      age.append(node("small", "cell-subtext mobile-update review-message", reason));
+    }
   }
-
   const relation = node("td");
   const relationName = row.attribute === 2 ? "单向关注" : row.attribute === 6 ? "互关" : "待核对";
   relation.append(node("span", row.attribute === 6 ? "relationship mutual" : "relationship", relationName));
+  if (isSpecial() && row.specialStatus === "pending") relation.append(node("small", "cell-subtext pending", "结果待确认"));
   if (row.removal === "pending") relation.append(node("small", "cell-subtext pending", "上次取关结果待确认"));
   element.append(checkCell, who, age, updated, relation);
   return element;
@@ -238,13 +251,15 @@ function rowElement(row, reason) {
 
 function renderSelection() {
   const enabled = !!canSelect();
-  const pageSelection = shown.filter(row => selected.has(row.mid)).length;
+  const eligible = new Set(selectable.map(row => row.mid));
+  const eligiblePage = shown.filter(row => eligible.has(row.mid));
+  const pageSelection = eligiblePage.filter(row => selected.has(row.mid)).length;
   const pageCheck = $("select-page");
-  pageCheck.disabled = !enabled || shown.length === 0;
-  pageCheck.checked = shown.length > 0 && pageSelection === shown.length;
-  pageCheck.indeterminate = pageSelection > 0 && pageSelection < shown.length;
+  pageCheck.disabled = !enabled || eligiblePage.length === 0;
+  pageCheck.checked = eligiblePage.length > 0 && pageSelection === eligiblePage.length;
+  pageCheck.indeterminate = pageSelection > 0 && pageSelection < eligiblePage.length;
   for (const checkbox of $("rows").querySelectorAll("input[data-mid]")) {
-    checkbox.disabled = !enabled;
+    checkbox.disabled = !enabled || !eligible.has(checkbox.dataset.mid);
     checkbox.checked = selected.has(checkbox.dataset.mid);
     checkbox.closest("tr").classList.toggle("is-selected", checkbox.checked);
   }
@@ -253,14 +268,15 @@ function renderSelection() {
   $("select-all").textContent = selectable.length > 0 && selected.size === selectable.length
     ? "取消全选" : "全选筛选结果";
   $("batch-button").disabled = !enabled || selected.size === 0;
-  $("batch-button").textContent = "批量取关" + (selected.size ? `（${num.format(selected.size)}）` : "");
+  $("batch-button").textContent = (isSpecial() ? "批量取消特别关注" : "批量取关") + (selected.size ? `（${num.format(selected.size)}）` : "");
 }
 
 function renderResults(scan, rows) {
   const { days, onlyOneWay } = options();
   const review = new Map();
   const candidates = [];
-  for (const row of rows) {
+  const specials = isSpecial() ? rows.filter(row => row.special === true && row.scanId === scan?.id) : [];
+  for (const row of isSpecial() ? [] : rows) {
     if (matchesFilter(row, days, onlyOneWay)) candidates.push(row);
     const reason = reviewReason(row, days, onlyOneWay);
     if (reason) review.set(row, reason);
@@ -269,8 +285,8 @@ function renderResults(scan, rows) {
 
   const query = $("search").value.trim().toLocaleLowerCase("zh-CN");
   const contains = row => !query || row.name.toLocaleLowerCase("zh-CN").includes(query) || row.mid.includes(query);
-  const results = (view === "matched" ? candidates : [...review.keys()]).filter(contains);
-  selectable = results;
+  const results = (isSpecial() ? specials : view === "matched" ? candidates : [...review.keys()]).filter(contains);
+  selectable = isSpecial() ? results.filter(row => specialCandidate(row, scan)) : results;
   // Remove selections that are no longer in the current view/search after a refresh.
   const eligibleIds = new Set(selectable.map(row => row.mid));
   for (const mid of selected) if (!eligibleIds.has(mid)) selected.delete(mid);
@@ -278,7 +294,8 @@ function renderResults(scan, rows) {
   page = Math.min(page, pageCount);
   shown = results.slice((page - 1) * pageSize, page * pageSize);
 
-  $("result-detail").textContent = view === "matched"
+  $("special-number").textContent = num.format(specials.length);
+  $("result-detail").textContent = isSpecial() ? "仅取消特别关注；不会取关、取消互关或删除自定义分组。" : view === "matched"
     ? "按最近可见的动态或视频投稿计算，门槛为 " + days + " 天。"
     : "这里的更新时间或关注关系尚未核实。请自行核对后勾选，支持批量取关。";
   $("matches-count").textContent = num.format(candidates.length);
@@ -296,17 +313,18 @@ function renderResults(scan, rows) {
   $("previous").disabled = page <= 1;
 
   let emptyTitle = "还没有扫描结果";
-  let emptyDetail = account ? "点「开始扫描」读取你的关注列表。" : "登录 B 站后，点「开始扫描」。";
+  let emptyDetail = isSpecial() ? "登录 B 站后，点「扫描特别关注」。"
+    : account ? "点「开始扫描」读取你的关注列表。" : "登录 B 站后，点「开始扫描」。";
   if (query) {
     emptyTitle = "没有匹配的账号";
     emptyDetail = "可以试试其他昵称或 UID。";
   } else if (active?.mode === "scan") {
     emptyTitle = "结果会陆续显示";
-    emptyDetail = "正在读取关注列表或检查更新。";
+    emptyDetail = isSpecial() ? "正在读取特别关注名单，完整扫描后可勾选。" : "正在读取关注列表或检查更新。";
   } else if (scan) {
-    emptyTitle = view === "matched" ? "暂无符合条件的账号" : "暂无待核对账号";
+    emptyTitle = isSpecial() ? "暂无特别关注账号" : view === "matched" ? "暂无符合条件的账号" : "暂无待核对账号";
     emptyDetail = scan.phase === "done"
-      ? "可调整停更时长或互关开关。"
+      ? isSpecial() ? "如需核实最新名单，请重新扫描。" : "可调整停更时长或互关开关。"
       : "继续扫描以检查剩余关注。";
   }
   $("empty-title").textContent = emptyTitle;
@@ -320,6 +338,17 @@ function render() {
   $("account-button").classList.toggle("connected", !!account);
   $("account-name").textContent = account?.name || (connecting ? "连接 B 站中" : desktop ? "去 B 站登录" : "打开 B 站");
   $("account-button").title = account ? "打开我的 B 站关注页" : "打开 B 站登录";
+  modeButtons.forEach(button => {
+    button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
+    button.disabled = Boolean(active || connecting);
+  });
+  $("intro-detail").textContent = isSpecial() ? "扫描特别关注，保留关注关系、互关与其它分组。" : "筛出长时间没更新的账号，勾选你想取关的人。";
+  $("inactive-rules").hidden = isSpecial();
+  $("special-rules").hidden = !isSpecial();
+  $("inactive-views").hidden = isSpecial();
+  $("special-count").hidden = !isSpecial();
+  $("age-heading").textContent = isSpecial() ? "状态" : "停更时间";
+  $("latest-heading").textContent = isSpecial() ? "处理方式" : "最近更新";
   $("only-one-way").disabled = active?.mode === "batch";
   daysInputs.forEach(input => { input.disabled = active?.mode === "batch"; });
   renderTask(scan, rows);
@@ -332,7 +361,7 @@ async function refreshAccount() {
   connecting = true;
   render();
   try {
-    snapshot = await readSnapshot();
+    snapshot = await readSnapshot(mode);
     if (cooldownSeconds()) return;
     const { currentAccount } = await connectToBili();
     setAccount(currentAccount);
@@ -352,18 +381,18 @@ async function refreshAccount() {
   }
 }
 
-async function operate(mode, task) {
+async function operate(operationMode, task) {
   if (!account || connecting || active) return;
   const expected = account.uid;
   const controller = new AbortController();
-  active = { mode, controller, ready: false };
+  active = { mode: operationMode, controller, ready: false };
   showNotice(null);
   render();
   try {
     await navigator.locks.request("bili-follow-cleaner", { ifAvailable: true }, async lock => {
       if (!lock) throw new BiliError(desktop ? "助手正在处理另一项操作，请稍后再试。"
         : "另一个扩展页面正在操作。请回到那个页面查看进度。");
-      snapshot = await readSnapshot();
+      snapshot = await readSnapshot(mode);
       if (cooldownSeconds()) throw new BiliError("请等 B 站限流冷却结束后再继续。", "throttled");
       const { api, currentAccount } = await connectToBili(controller.signal);
       setAccount(currentAccount);
@@ -375,13 +404,13 @@ async function operate(mode, task) {
     });
   } catch (error) {
     if (error.name === "AbortError") {
-      showNotice(mode === "batch" ? "本批取关已停止。"
+      showNotice(operationMode === "batch" ? (isSpecial() ? "本批取消特别关注已停止。" : "本批取关已停止。")
         : cooldownSeconds() ? "自动续扫已取消。冷却结束后可手动继续。" : "扫描已暂停，可以随时继续。");
     } else {
       if (["account", "tab", "sleeping", "permission"].includes(error.kind)) setAccount(null);
       showNotice(error.message || "操作遇到错误，请重试。", true);
     }
-    snapshot = await readSnapshot().catch(() => snapshot);
+    snapshot = await readSnapshot(mode).catch(() => snapshot);
   } finally {
     active = null;
     lastConnect = Date.now();
@@ -401,7 +430,7 @@ function beginScan(forceNew) {
   page = 1;
   return operate("scan", async (api, signal) => {
     const scan = visibleScan();
-    if (forceNew || !scan || scan.phase === "done") snapshot = await resetSnapshot(account);
+    if (forceNew || !scan || scan.phase === "done") snapshot = await resetSnapshot(account, mode);
     render();
     await scanWithRecovery(api, snapshot, { signal, onProgress: render });
   });
@@ -412,11 +441,14 @@ function previewBatch() {
   const chosen = selectable.filter(row => selected.has(row.mid));
   if (!chosen.length) return;
   const criteria = options();
-  confirmed = { ...criteria, view, owner: account.uid, scanId: visibleScan()?.id, ids: chosen.map(row => row.mid) };
-  $("confirm-detail").textContent = `将逐个取关你勾选的 ${num.format(chosen.length)} 个账号。`
+  confirmed = { ...criteria, mode, view, owner: account.uid, scanId: visibleScan()?.id, ids: chosen.map(row => row.mid) };
+  $("confirm-title").textContent = isSpecial() ? "确认取消特别关注" : "确认取关";
+  $("confirm-detail").textContent = isSpecial()
+    ? `将逐个取消勾选的 ${num.format(chosen.length)} 个账号的特别关注。关注、互关与其它分组保持原样。每次操作前后均重新核对。`
+    : `将逐个取关你勾选的 ${num.format(chosen.length)} 个账号。`
     + (view === "review" ? " 这些账号的更新时间或关注关系尚不明确，不代表已停更。请核对名单后再确认；取关前仍会检查关注关系。" : "");
   $("confirm-names").replaceChildren(...chosen.map(row => node("li", "", row.name + " · " + row.mid)));
-  $("confirm-button").textContent = `确认取关（${num.format(chosen.length)}）`;
+  $("confirm-button").textContent = `${isSpecial() ? "确认取消特别关注" : "确认取关"}（${num.format(chosen.length)}）`;
   const dialog = $("confirm-dialog");
   dialog.returnValue = "";
   dialog.showModal();
@@ -426,18 +458,18 @@ function finishConfirmation() {
   const choice = confirmed;
   confirmed = null;
   if (!choice || $("confirm-dialog").returnValue !== "confirm") return;
-  if (!canSelect() || choice.owner !== account.uid || choice.scanId !== visibleScan()?.id) {
-    showNotice("账号或扫描列表已变化。请重新勾选想取关的账号。", true);
+  if (!canSelect() || choice.mode !== mode || choice.owner !== account.uid || choice.scanId !== visibleScan()?.id) {
+    showNotice("账号或扫描列表已变化。请重新勾选本次要处理的账号。", true);
     render();
     return;
   }
   selected.clear();
   void operate("batch", async (api, signal) => {
-    if (choice.scanId !== visibleScan()?.id || choice.owner !== account.uid || choice.ids.some(mid => {
+    if (choice.mode !== mode || choice.scanId !== visibleScan()?.id || choice.owner !== account.uid || choice.ids.some(mid => {
       const row = snapshot.rows.get(mid);
-      return !row || !batchCandidate(row, choice.days, choice.onlyOneWay, choice.view);
-    })) throw new BiliError("列表已发生变化。请重新勾选想取关的账号。");
-    await unfollowSelected(api, snapshot, {
+      return !row || !(isSpecial() ? specialCandidate(row, visibleScan()) : batchCandidate(row, choice.days, choice.onlyOneWay, choice.view));
+    })) throw new BiliError("列表已发生变化。请重新勾选本次要处理的账号。");
+    await (isSpecial() ? removeSpecialSelected : unfollowSelected)(api, snapshot, {
       ...choice, signal, onProgress: () => { active.ready = true; render(); }
     });
   });
@@ -464,6 +496,18 @@ $("account-button").addEventListener("click", () => {
   if (desktop) desktop.open(followUrl ?? loginUrl);
   else void chrome.tabs.create({ url: followUrl ?? "https://www.bilibili.com/" });
 });
+modeButtons.forEach(button => button.addEventListener("click", () => {
+  if (active || connecting || button.dataset.mode === mode) return;
+  mode = button.dataset.mode;
+  selected.clear();
+  page = 1;
+  confirmed = null;
+  view = "matched";
+  snapshot = { scan: null, rows: new Map() };
+  showNotice(null);
+  render();
+  void refreshAccount();
+}));
 daysInputs.forEach(input => input.addEventListener("change", changedFilter));
 $("only-one-way").addEventListener("change", changedFilter);
 $("search").addEventListener("input", changedFilter);
@@ -481,14 +525,16 @@ $("next").addEventListener("click", () => {
 });
 $("rows").addEventListener("change", event => {
   const mid = event.target.dataset.mid;
-  if (!canSelect() || !mid) return;
+  if (!canSelect() || !mid || !selectable.some(row => row.mid === mid)) return;
   if (event.target.checked) selected.add(mid);
   else selected.delete(mid);
   renderSelection();
 });
 $("select-page").addEventListener("change", event => {
   if (!canSelect()) return;
+  const eligible = new Set(selectable.map(row => row.mid));
   for (const row of shown) {
+    if (!eligible.has(row.mid)) continue;
     if (event.target.checked) selected.add(row.mid);
     else selected.delete(row.mid);
   }
@@ -508,13 +554,14 @@ window.addEventListener("focus", () => {
 desktop?.onReturn(() => { void refreshAccount(); });
 globalThis.chrome?.storage?.onChanged.addListener((_changes, area) => {
   if (area === "local" && !active && !connecting) {
-    void readSnapshot().then(current => {
-      if (active || connecting) return;
+    const readingMode = mode;
+    void readSnapshot(readingMode).then(current => {
+      if (active || connecting || readingMode !== mode) return;
       snapshot = current;
       const { days, onlyOneWay } = options();
       for (const mid of selected) {
         const row = snapshot.rows.get(mid);
-        if (!row || !batchCandidate(row, days, onlyOneWay, view)) selected.delete(mid);
+        if (!row || !(isSpecial() ? specialCandidate(row, visibleScan()) : batchCandidate(row, days, onlyOneWay, view))) selected.delete(mid);
       }
       render();
     }).catch(() => {});

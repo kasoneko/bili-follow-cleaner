@@ -25,11 +25,16 @@
   <main class="shell workspace">
     <div class="intro">
       <h1>清理 B 站关注</h1>
-      <p>筛出长时间没更新的账号，勾选你想取关的人。</p>
+      <p id="intro-detail">筛出长时间没更新的账号，勾选你想取关的人。</p>
     </div>
 
     <section class="card scan-card" aria-label="扫描关注">
-      <div class="rules">
+      <div class="mode-switch" aria-label="清理方式">
+        <button class="button secondary" type="button" data-mode="inactive" aria-pressed="true">停更清理</button>
+        <button class="button secondary" type="button" data-mode="special" aria-pressed="false">特别关注管理</button>
+      </div>
+      <div id="special-rules" class="rules" hidden>扫描全部特别关注，勾选后取消特别关注，保留原关注关系和其它分组。</div>
+      <div id="inactive-rules" class="rules">
         <fieldset class="threshold">
           <legend>停更时长</legend>
           <div class="segments">
@@ -47,7 +52,7 @@
       <div class="task">
         <div class="task-copy">
           <div class="task-heading"><strong id="task-title">连接 B 站中</strong><span id="task-count"></span></div>
-          <progress id="task-progress" max="100" value="0" aria-label="扫描或取关进度" hidden></progress>
+          <progress id="task-progress" max="100" value="0" aria-label="扫描或批量操作进度" hidden></progress>
           <p id="task-detail">请保留已登录的 B 站网页。</p>
         </div>
         <div class="task-actions">
@@ -70,10 +75,11 @@
         </label>
       </div>
       <div class="result-controls">
-        <div class="views" aria-label="结果类型">
+        <div id="inactive-views" class="views" aria-label="结果类型">
           <button type="button" data-view="matched" aria-pressed="true">符合条件 <span id="matches-count">0</span></button>
           <button type="button" data-view="review" aria-pressed="false">待核对 <span id="review-count">0</span></button>
         </div>
+        <div id="special-count" class="views" hidden>特别关注名单 <strong id="special-number">0</strong></div>
         <div class="selection-actions">
           <button type="button" class="text-button" id="select-all" disabled>全选筛选结果</button>
           <button class="button danger-outline" type="button" id="batch-button" disabled>批量取关</button>
@@ -85,8 +91,8 @@
             <tr>
               <th class="check-cell" scope="col"><input id="select-page" type="checkbox" aria-label="全选本页"></th>
               <th scope="col">关注账号</th>
-              <th scope="col">停更时间</th>
-              <th class="latest-column" scope="col">最近更新</th>
+              <th scope="col" id="age-heading">停更时间</th>
+              <th class="latest-column" scope="col" id="latest-heading">最近更新</th>
               <th scope="col">关注关系</th>
             </tr>
           </thead>

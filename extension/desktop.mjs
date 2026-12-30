@@ -44,10 +44,15 @@ const storage = {
       for (const [key, value] of Object.entries(entries)) store.put(value, key);
     });
   },
-  reset(key, value) {
+  reset(key, value, prefix) {
     return useStorage("readwrite", store => {
-      store.clear();
-      store.put(value, key);
+      const cursor = store.openCursor();
+      cursor.onsuccess = () => {
+        const item = cursor.result;
+        if (!item) { store.put(value, key); return; }
+        if (typeof item.key === "string" && item.key.startsWith(prefix)) item.delete();
+        item.continue();
+      };
     });
   }
 };
